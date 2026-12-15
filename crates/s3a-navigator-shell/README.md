@@ -128,3 +128,28 @@ Seal verdicts stay honest: a packed seal trailer this reader
 cannot verify reports `unverified` (NotChecked), never sealed;
 no trailer reports `unsealed`. Unknown header flag bits beyond
 0x007f are still rejected.
+
+## Tape-catalog selective unpack (`--extract`, Dec 15, 2026 iteration)
+
+The manifest is the catalog; extract unpacks exactly the slab
+needed (Ashley's QIC-150 tape analogy) without decoding the whole
+archive:
+
+```
+s3a-navigator --extract index:2 --out tile.bin <file.s3a>
+s3a-navigator --extract type:78 --out manifest.txt <file.s3a>
+s3a-navigator --extract key:demo-video --out video.mp4 <file.s3a>
+s3a-navigator --extract key:paper:x --out - <file.s3a>  # bytes to stdout
+```
+
+Selectors: `index:N` (that tile's payload), `type:N` (matching
+tiles' payloads concatenated in index order), `key:KEY` (Tile 23
+document; chunked documents reassembled from chunk tiles in order).
+Bytes go to `--out` (`-` = stdout, receipt JSON to stderr); the
+versioned receipt (`schema: s3a-navigator-extract`) names every slab
+unpacked (index/type/offset/size/role/seal state), the extracted
+SHA-256, and for chunked documents the manifest's expected
+SHA-256/total_bytes with `hash_verified` true/false stated honestly.
+Hash-verification failure writes nothing and exits nonzero. Missing
+index/type/key is an error, never an empty success. Read-only on the
+archive; zero new dependencies.

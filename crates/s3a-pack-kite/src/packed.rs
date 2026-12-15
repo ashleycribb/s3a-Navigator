@@ -51,6 +51,8 @@ pub(crate) struct PackedTile<'a> {
     pub header: HyperTileHeader,
     pub payload: &'a [u8],
     pub slot_size: usize,
+    /// Byte offset of this slab in the archive (tape catalog).
+    pub offset: usize,
 }
 
 impl PackedTile<'_> {
@@ -97,6 +99,7 @@ pub(crate) fn walk_packed<'a>(bytes: &'a [u8], header: &FileHeader) -> Vec<Packe
             header: hdr,
             payload,
             slot_size,
+            offset,
         });
         offset += slot_size;
     }

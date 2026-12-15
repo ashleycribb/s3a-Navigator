@@ -9,6 +9,7 @@ mod consent;
 mod content;
 mod context;
 mod error;
+mod extract;
 mod front_matter;
 mod open;
 mod packed;
@@ -22,6 +23,7 @@ pub use consent::{ConsentClass, ConsentEval};
 pub use content::tile_records_for_bytes;
 pub use context::{Clock, KiteContext, ProcessClock, REQUIRED_UA_FONTS};
 pub use error::KiteError;
+pub use extract::extract_for_bytes;
 pub use front_matter::{parse_front_matter, parse_front_matter_bytes, FrontMatter};
 pub use open::{
     close, hit_test, open, open_path, open_verified, proceed_to_warehouse,
@@ -34,7 +36,7 @@ pub use render::{
 };
 pub use report::KiteVerificationReport;
 pub use types::{
-    Hit, RecordFieldValue, TileContent, TileDescriptor, TileRecordContent, TileSealVerdict,
-    TileSelector,
+    ExtractOutcome, ExtractSelector, ExtractedSlab, Hit, RecordFieldValue, TileContent,
+    TileDescriptor, TileRecordContent, TileSealVerdict, TileSelector,
 };
 pub use verify::DerivedVerification;

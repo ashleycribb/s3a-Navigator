@@ -8,8 +8,9 @@
 use std::process::ExitCode;
 
 use s3a_navigator_shell::{
-    manifest_with_source, parse_cli_args, records_report_with_source, vault_view_with_source,
-    CliArgs, PackTileDescriptorSource, PackTileRecordSource, VaultView,
+    extract_report_with_source, manifest_with_source, parse_cli_args, records_report_with_source,
+    vault_view_with_source, CliArgs, PackTileDescriptorSource, PackTileExtractSource,
+    PackTileRecordSource, VaultView,
 };
 
 fn cli() -> Result<CliArgs, String> {
@@ -59,6 +60,58 @@ fn run_json(args: &CliArgs) -> ExitCode {
     }
 }
 
+/// Tape-catalog selective unpack: bytes to `--out` (or stdout with
+/// `--out -`, receipt JSON to stderr); receipt JSON to stdout
+/// otherwise. Hash-verification failure writes nothing and fails.
+fn run_extract(args: &CliArgs) -> ExitCode {
+    use std::io::Write;
+    let selector = args.extract.as_ref().expect("extract mode");
+    let out = args.out.as_deref().expect("--out required by parser");
+    let bytes = match std::fs::read(&args.path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("s3a-navigator: {}: {e}", args.path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (receipt, data) = extract_report_with_source(
+        &args.path.display().to_string(),
+        &bytes,
+        selector,
+        Some(out),
+        &PackTileExtractSource,
+    );
+    let failed = !receipt.errors.is_empty() || receipt.hash_verified == Some(false);
+    if failed {
+        if out == "-" {
+            eprint!("{}", receipt.to_json());
+        } else {
+            print!("{}", receipt.to_json());
+        }
+        return ExitCode::FAILURE;
+    }
+    let data = data.expect("data on success");
+    let write_result = if out == "-" {
+        std::io::stdout().write_all(&data)
+    } else {
+        std::fs::write(out, &data)
+    };
+    match write_result {
+        Ok(()) => {
+            if out == "-" {
+                eprint!("{}", receipt.to_json());
+            } else {
+                print!("{}", receipt.to_json());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("s3a-navigator: {out}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn load_view(args: &CliArgs) -> Result<VaultView, String> {
     let path = &args.path;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -79,6 +132,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.extract.is_some() {
+        return run_extract(&args);
+    }
     if args.json {
         return run_json(&args);
     }
@@ -176,6 +232,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.extract.is_some() {
+        return run_extract(&args);
+    }
     if args.json {
         return run_json(&args);
     }

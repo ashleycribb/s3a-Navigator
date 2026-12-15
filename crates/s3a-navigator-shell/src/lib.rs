@@ -423,6 +423,11 @@ pub struct CliArgs {
     pub tile: Option<u32>,
     pub tile_type: Option<u32>,
     pub limit: usize,
+    /// Tape-catalog selective unpack selector (`--extract`).
+    pub extract: Option<ExtractSelector>,
+    /// Extract output path (`--out`); `-` = bytes to stdout,
+    /// receipt JSON to stderr.
+    pub out: Option<String>,
 }
 
 impl CliArgs {
@@ -449,6 +454,8 @@ where
     let mut tile: Option<u32> = None;
     let mut tile_type: Option<u32> = None;
     let mut limit = DEFAULT_RECORD_LIMIT;
+    let mut extract: Option<ExtractSelector> = None;
+    let mut out: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
     let mut iter = args.into_iter().map(|s| s.as_ref().to_string()).peekable();
     let parse_u32 = |flag: &str, value: &str| -> Result<u32, String> {
@@ -482,6 +489,12 @@ where
                 records = true;
                 limit = parse_u32("--limit", &value("--limit")?)? as usize;
             }
+            "--extract" => {
+                extract = Some(ExtractSelector::parse(&value("--extract")?)?);
+            }
+            "--out" => {
+                out = Some(value("--out")?);
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag: {other}"));
             }
@@ -491,6 +504,15 @@ where
     if tile.is_some() && tile_type.is_some() {
         return Err("--tile and --type cannot be combined".to_string());
     }
+    if extract.is_some() && records {
+        return Err("--extract cannot be combined with records mode".to_string());
+    }
+    if extract.is_some() && out.is_none() {
+        return Err("--extract requires --out <path> (or --out - for stdout)".to_string());
+    }
+    if extract.is_none() && out.is_some() {
+        return Err("--out is only valid with --extract".to_string());
+    }
     match paths.len() {
         1 => Ok(CliArgs {
             path: parse_args(paths)?,
@@ -499,9 +521,11 @@ where
             tile,
             tile_type,
             limit,
+            extract,
+            out,
         }),
         _ => Err(
-            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N] <file.s3a>"
+            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N] [--extract index:N|type:N|key:KEY --out PATH] <file.s3a>"
                 .to_string(),
         ),
     }
@@ -1041,6 +1065,281 @@ impl RecordsReport {
                 .collect();
             format!("[{}]", inner.join(", "))
         };
+        out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
+        out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Tape-catalog selective unpack selector (Navigator, Dec 15, 2026;
+/// Ashley's QIC-150 analogy): the manifest is the catalog, extract
+/// unpacks exactly the slab needed — by tile index, tile type, or
+/// Tile 23 document key (chunked documents reassembled and
+/// hash-verified by the pack layer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractSelector {
+    Index(u32),
+    Type(u32),
+    Key(String),
+}
+
+impl ExtractSelector {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let (kind, value) = s
+            .split_once(':')
+            .ok_or_else(|| format!("--extract selector must be index:N, type:N, or key:KEY, got {s}"))?;
+        match kind {
+            "index" => value
+                .parse::<u32>()
+                .map(ExtractSelector::Index)
+                .map_err(|_| format!("--extract index expects a non-negative integer, got {value}")),
+            "type" => value
+                .parse::<u32>()
+                .map(ExtractSelector::Type)
+                .map_err(|_| format!("--extract type expects a non-negative integer, got {value}")),
+            "key" if !value.is_empty() => Ok(ExtractSelector::Key(value.to_string())),
+            _ => Err(format!(
+                "--extract selector must be index:N, type:N, or key:KEY, got {s}"
+            )),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            ExtractSelector::Index(i) => format!("index:{i}"),
+            ExtractSelector::Type(t) => format!("type:{t}"),
+            ExtractSelector::Key(k) => format!("key:{k}"),
+        }
+    }
+}
+
+/// One slab unpacked by an extract, as named in the receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractSlab {
+    pub index: u32,
+    pub type_id: u32,
+    pub kind: &'static str,
+    pub offset: u64,
+    pub size_bytes: u64,
+    pub payload_bytes: u64,
+    pub role: &'static str,
+    pub seal_state: &'static str,
+}
+
+/// Extracted bytes plus their catalog receipt facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractData {
+    pub data: Vec<u8>,
+    pub slabs: Vec<ExtractSlab>,
+    pub seal_state: &'static str,
+    pub sha256: String,
+    pub expected_sha256: Option<String>,
+    pub expected_bytes: Option<u64>,
+    pub hash_verified: Option<bool>,
+    pub warnings: Vec<String>,
+}
+
+/// Source of selective unpacks for archive bytes.
+pub trait TileExtractSource {
+    fn extract(&self, bytes: &[u8], selector: &ExtractSelector) -> Result<ExtractData, String>;
+}
+
+/// Pack-backed extract source: `s3a-pack-kite`'s `extract_for_bytes`
+/// (valid floors, CRC-checked payloads, chunk reassembly with
+/// manifest SHA-256 verification). No pinned signer keys, matching
+/// the descriptor/record sources.
+pub struct PackTileExtractSource;
+
+impl TileExtractSource for PackTileExtractSource {
+    fn extract(&self, bytes: &[u8], selector: &ExtractSelector) -> Result<ExtractData, String> {
+        let pack_selector = match selector {
+            ExtractSelector::Index(i) => s3a_pack_kite::ExtractSelector::Index(*i),
+            ExtractSelector::Type(t) => s3a_pack_kite::ExtractSelector::Type(*t),
+            ExtractSelector::Key(k) => s3a_pack_kite::ExtractSelector::Key(k.clone()),
+        };
+        let seal_label = |seal: s3a_pack_kite::TileSealVerdict| match seal {
+            s3a_pack_kite::TileSealVerdict::Sealed => SealState::Sealed.label(),
+            s3a_pack_kite::TileSealVerdict::Unsealed => SealState::Unsealed.label(),
+            s3a_pack_kite::TileSealVerdict::SealFailed => SealState::SealFailed.label(),
+            s3a_pack_kite::TileSealVerdict::NotChecked => SealState::Unverified.label(),
+        };
+        let outcome = s3a_pack_kite::extract_for_bytes(bytes, &[], &pack_selector)
+            .map_err(|e| format!("{}: {}", e.code(), e.message()))?;
+        Ok(ExtractData {
+            data: outcome.data,
+            slabs: outcome
+                .slabs
+                .into_iter()
+                .map(|s| ExtractSlab {
+                    index: s.index,
+                    type_id: s.type_id,
+                    kind: tile_kind_label(Some(s.type_id)),
+                    offset: s.offset,
+                    size_bytes: s.size_bytes,
+                    payload_bytes: s.payload_bytes,
+                    role: s.role,
+                    seal_state: seal_label(s.seal),
+                })
+                .collect(),
+            seal_state: seal_label(outcome.seal),
+            sha256: outcome.sha256,
+            expected_sha256: outcome.expected_sha256,
+            expected_bytes: outcome.expected_bytes,
+            hash_verified: outcome.hash_verified,
+            warnings: outcome.warnings,
+        })
+    }
+}
+
+/// Agent extract receipt schema. Bump on breaking shape change.
+pub const EXTRACT_SCHEMA: &str = "s3a-navigator-extract";
+pub const EXTRACT_SCHEMA_VERSION: u32 = 1;
+
+/// JSON receipt for one selective unpack: what was unpacked, from
+/// which slabs (offsets/sizes/roles), seal state, and hash
+/// verification. The bytes themselves go to `--out`, never into the
+/// receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractReceipt {
+    pub path: String,
+    pub name: String,
+    pub selector: String,
+    pub output: Option<String>,
+    pub data_len: u64,
+    pub sha256: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub expected_bytes: Option<u64>,
+    pub hash_verified: Option<bool>,
+    pub seal_state: &'static str,
+    pub slabs: Vec<ExtractSlab>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Extract via a source, returning the receipt and (on success) the
+/// bytes. Source failure is an error in the receipt with no data,
+/// never fabricated bytes. A hash mismatch still returns the data
+/// with `hash_verified: Some(false)`; the caller decides whether to
+/// write it (the CLI does not).
+pub fn extract_report_with_source(
+    path: &str,
+    bytes: &[u8],
+    selector: &ExtractSelector,
+    output: Option<&str>,
+    source: &dyn TileExtractSource,
+) -> (ExtractReceipt, Option<Vec<u8>>) {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let mut receipt = ExtractReceipt {
+        path: path.to_string(),
+        name,
+        selector: selector.describe(),
+        output: output.map(|s| s.to_string()),
+        data_len: 0,
+        sha256: None,
+        expected_sha256: None,
+        expected_bytes: None,
+        hash_verified: None,
+        seal_state: SealState::Unverified.label(),
+        slabs: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+    match source.extract(bytes, selector) {
+        Ok(extracted) => {
+            receipt.data_len = extracted.data.len() as u64;
+            receipt.sha256 = Some(extracted.sha256);
+            receipt.expected_sha256 = extracted.expected_sha256;
+            receipt.expected_bytes = extracted.expected_bytes;
+            receipt.hash_verified = extracted.hash_verified;
+            receipt.seal_state = extracted.seal_state;
+            receipt.slabs = extracted.slabs;
+            receipt.warnings = extracted.warnings;
+            if receipt.hash_verified == Some(false) {
+                receipt.warnings.push(
+                    "hash verification failed: extracted bytes do not match the chunk manifest"
+                        .to_string(),
+                );
+            }
+            (receipt, Some(extracted.data))
+        }
+        Err(e) => {
+            receipt.errors.push(e);
+            (receipt, None)
+        }
+    }
+}
+
+impl ExtractReceipt {
+    /// Stable JSON rendering (hand-rolled: zero new dependencies).
+    pub fn to_json(&self) -> String {
+        let opt_str = |v: &Option<String>| match v {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_string(),
+        };
+        let opt_u64 = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
+        let opt_bool = |v: Option<bool>| {
+            v.map(|b| b.to_string()).unwrap_or_else(|| "null".into())
+        };
+        let list = |items: &[String]| -> String {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema\": \"{EXTRACT_SCHEMA}\",\n"));
+        out.push_str(&format!(
+            "  \"schema_version\": {EXTRACT_SCHEMA_VERSION},\n"
+        ));
+        out.push_str(&format!("  \"path\": \"{}\",\n", json_escape(&self.path)));
+        out.push_str(&format!("  \"name\": \"{}\",\n", json_escape(&self.name)));
+        out.push_str(&format!(
+            "  \"selector\": \"{}\",\n",
+            json_escape(&self.selector)
+        ));
+        out.push_str(&format!("  \"output\": {},\n", opt_str(&self.output)));
+        out.push_str(&format!("  \"data_len\": {},\n", self.data_len));
+        out.push_str(&format!("  \"sha256\": {},\n", opt_str(&self.sha256)));
+        out.push_str(&format!(
+            "  \"expected_sha256\": {},\n",
+            opt_str(&self.expected_sha256)
+        ));
+        out.push_str(&format!(
+            "  \"expected_bytes\": {},\n",
+            opt_u64(self.expected_bytes)
+        ));
+        out.push_str(&format!(
+            "  \"hash_verified\": {},\n",
+            opt_bool(self.hash_verified)
+        ));
+        out.push_str(&format!("  \"seal_state\": \"{}\",\n", self.seal_state));
+        out.push_str("  \"slabs\": [");
+        if self.slabs.is_empty() {
+            out.push_str("],\n");
+        } else {
+            out.push('\n');
+            for (i, s) in self.slabs.iter().enumerate() {
+                out.push_str(&format!(
+                    "    {{\"index\": {}, \"type_id\": {}, \"kind\": \"{}\", \"offset\": {}, \"size_bytes\": {}, \"payload_bytes\": {}, \"role\": \"{}\", \"seal_state\": \"{}\"}}{}\n",
+                    s.index,
+                    s.type_id,
+                    json_escape(s.kind),
+                    s.offset,
+                    s.size_bytes,
+                    s.payload_bytes,
+                    s.role,
+                    s.seal_state,
+                    if i + 1 < self.slabs.len() { "," } else { "" },
+                ));
+            }
+            out.push_str("  ],\n");
+        }
         out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
         out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
         out.push_str("}\n");
