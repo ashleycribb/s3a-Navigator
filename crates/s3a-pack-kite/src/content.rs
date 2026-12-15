@@ -1,0 +1,488 @@
+//! Agent-readable tile contents (Navigator, Dec 15, 2026): records
+//! out of tiles, fields as stored, seal verdict attached per tile.
+//!
+//! S3A's original purpose is a medium for an academic corpus that AI
+//! agents read the contents of, not only the structure. This is the
+//! read path: valid floors only (invalid/torn tiles absent, matching
+//! descriptors), payload CRC checked before decoding, records
+//! withheld by a consent-withdrawn mark excluded and counted
+//! (matching `scholar_paper_records`), and undecodable tiles state
+//! why instead of fabricating records. Read-only.
+
+use std::collections::{BTreeMap, HashSet};
+
+use s3a_core::TileType;
+use s3a_engine::MmapReader;
+use s3a_pack_scholar::records::{
+    AcademicPaperRecord, AgentRegistryRecord, AiTraceRecord, HumanLrsRecord,
+};
+use s3a_pack_scholar::{
+    ScholarPaperBlobHeader, ScholarPaperRecord, ScholarTileType, AGENT_FLAG_ACTIVE,
+    AGENT_FLAG_DISABLED, AGENT_FLAG_REQUIRES_HUMAN_GATE, STEP_CLAIM, STEP_HALLUCINATION,
+    STEP_NOTE, STEP_REASONING, STEP_TOOL_CALL,
+};
+use sha2::{Digest, Sha256};
+
+use crate::consent::{evaluate, EvalInputs};
+use crate::open::tile_descriptors_for_bytes;
+use crate::types::{
+    RecordFieldValue, TileContent, TileDescriptor, TileRecordContent, TileSelector,
+};
+use crate::verify::derive_verification;
+use crate::KiteError;
+
+type Fields = Vec<(String, RecordFieldValue)>;
+
+fn u(name: &str, v: u64) -> (String, RecordFieldValue) {
+    (name.to_string(), RecordFieldValue::U64(v))
+}
+fn t(name: &str, v: impl Into<String>) -> (String, RecordFieldValue) {
+    (name.to_string(), RecordFieldValue::Text(v.into()))
+}
+fn b(name: &str, v: bool) -> (String, RecordFieldValue) {
+    (name.to_string(), RecordFieldValue::Bool(v))
+}
+fn f(name: &str, v: f32) -> (String, RecordFieldValue) {
+    (name.to_string(), RecordFieldValue::F64(v as f64))
+}
+fn opt_text(name: &str, v: &Option<String>) -> (String, RecordFieldValue) {
+    (
+        name.to_string(),
+        v.clone().map(RecordFieldValue::Text).unwrap_or(RecordFieldValue::Null),
+    )
+}
+fn session_hex(uuid: [u64; 2]) -> String {
+    format!("{:016x}{:016x}", uuid[0], uuid[1])
+}
+fn coord(name: &str, c: s3a_core::S3ACoordinate) -> (String, RecordFieldValue) {
+    (
+        name.to_string(),
+        RecordFieldValue::Object(vec![
+            u("level", c.level as u64),
+            u("tile_id", c.tile_id as u64),
+            u("record_offset", c.record_offset as u64),
+        ]),
+    )
+}
+
+/// Read decoded tile contents for the selected valid tiles, at most
+/// `limit` records per tile. Selector `Index` on a missing/invalid
+/// tile is a `tile_not_found` error; `Type` with no matches is an
+/// empty list. Non-archive/unsupported bytes error exactly as
+/// `tile_descriptors_for_bytes` does.
+pub fn tile_records_for_bytes(
+    bytes: &[u8],
+    pinned_keys: &[[u8; 32]],
+    selector: TileSelector,
+    limit: usize,
+) -> Result<Vec<TileContent>, KiteError> {
+    let descriptors = tile_descriptors_for_bytes(bytes, pinned_keys)?;
+    let selected: Vec<TileDescriptor> = match selector {
+        TileSelector::All => descriptors,
+        TileSelector::Index(i) => {
+            let found: Vec<_> = descriptors.into_iter().filter(|d| d.index == i).collect();
+            if found.is_empty() {
+                return Err(KiteError::new(
+                    "tile_not_found",
+                    format!("tile index {i} not found or invalid"),
+                ));
+            }
+            found
+        }
+        TileSelector::Type(t) => descriptors.into_iter().filter(|d| d.type_id == t).collect(),
+    };
+    let reader = MmapReader::from_bytes(bytes)
+        .map_err(|e| KiteError::new("invalid_magic", format!("MmapReader::from_bytes: {e}")))?;
+    if reader.is_edge_archive() {
+        return Ok(selected
+            .into_iter()
+            .map(|descriptor| TileContent {
+                total_records: descriptor.record_count as u64,
+                descriptor,
+                records: Vec::new(),
+                truncated: false,
+                withheld_count: 0,
+                unreadable: Some(
+                    "edge tile contents are not decoded by Navigator yet".to_string(),
+                ),
+            })
+            .collect());
+    }
+    let derived = derive_verification(bytes, &reader, pinned_keys);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let eval = evaluate(&EvalInputs {
+        reader: &reader,
+        report: &derived.report,
+        highest_authentic: derived.highest_authentic,
+        has_seal_records: derived.has_seal_records,
+        now,
+    });
+    let invalid: HashSet<u32> = derived.report.invalid_tile_indices.iter().copied().collect();
+    let v2_papers = reassemble_v2_papers(&reader, &invalid);
+    Ok(selected
+        .into_iter()
+        .map(|descriptor| {
+            decode_tile(&reader, descriptor, limit, &eval.mark_withheld, &v2_papers)
+        })
+        .collect())
+}
+
+struct V2Paper {
+    /// Tile index carrying chunk 0; the record is emitted there.
+    first_tile: u32,
+    total_chunks: u16,
+    result: Result<ScholarPaperRecord, String>,
+}
+
+/// Reassemble type-12 v2 papers across valid tiles (mirror
+/// `scholar_paper_records` chunk validation), keyed by paper hash.
+fn reassemble_v2_papers(
+    reader: &MmapReader,
+    invalid: &HashSet<u32>,
+) -> BTreeMap<[u8; 32], V2Paper> {
+    type Chunks = (ScholarPaperBlobHeader, BTreeMap<u16, (u32, Vec<u8>)>);
+    let mut by_hash: BTreeMap<[u8; 32], Chunks> = BTreeMap::new();
+    let mut errors: BTreeMap<[u8; 32], String> = BTreeMap::new();
+    for idx in 0..reader.tile_count() {
+        if invalid.contains(&idx) {
+            continue;
+        }
+        let Ok((hdr, payload)) = reader.try_get_tile(idx as usize) else {
+            continue;
+        };
+        if hdr.tile_type != ScholarTileType::ACADEMIC_PAPERS || hdr.record_layout_version != 2 {
+            continue;
+        }
+        let plen = (hdr.payload_bytes as usize).min(payload.len());
+        let data = &payload[..plen];
+        let bsz = std::mem::size_of::<ScholarPaperBlobHeader>();
+        if data.len() < bsz {
+            continue;
+        }
+        let blob: ScholarPaperBlobHeader = bytemuck::pod_read_unaligned(&data[..bsz]);
+        let chunk_len = blob.chunk_bytes as usize;
+        if bsz.checked_add(chunk_len) != Some(data.len())
+            || blob.total_chunks == 0
+            || blob.chunk_index >= blob.total_chunks
+            || crc32c::crc32c(&data[bsz..]) != blob.chunk_crc32
+        {
+            errors
+                .entry(blob.sha256_hash)
+                .or_insert_with(|| format!("tile {idx} v2 chunk header/CRC inconsistent"));
+            continue;
+        }
+        let entry = by_hash
+            .entry(blob.sha256_hash)
+            .or_insert_with(|| (blob, BTreeMap::new()));
+        if entry.0.total_chunks != blob.total_chunks || entry.0.total_bytes != blob.total_bytes {
+            errors
+                .entry(blob.sha256_hash)
+                .or_insert_with(|| "v2 chunks of one paper disagree on totals".to_string());
+            continue;
+        }
+        entry.1.insert(blob.chunk_index, (idx, data[bsz..].to_vec()));
+    }
+    by_hash
+        .into_iter()
+        .map(|(sha, (blob, chunks))| {
+            let first_tile = chunks.get(&0).map(|(i, _)| *i).unwrap_or(u32::MAX);
+            let result = if let Some(e) = errors.get(&sha) {
+                Err(e.clone())
+            } else if chunks.len() != blob.total_chunks as usize {
+                Err(format!(
+                    "v2 paper missing chunks ({} of {})",
+                    chunks.len(),
+                    blob.total_chunks
+                ))
+            } else {
+                let mut full = Vec::with_capacity(blob.total_bytes as usize);
+                for (_, (_, data)) in &chunks {
+                    full.extend_from_slice(data);
+                }
+                if full.len() != blob.total_bytes as usize {
+                    Err("v2 reassembled length != total_bytes".to_string())
+                } else if <[u8; 32]>::from(Sha256::digest(&full)) != sha {
+                    Err("v2 reassembled paper SHA-256 mismatch".to_string())
+                } else {
+                    serde_json::from_slice::<ScholarPaperRecord>(&full)
+                        .map_err(|e| format!("v2 paper JSON invalid: {e}"))
+                }
+            };
+            (
+                sha,
+                V2Paper {
+                    first_tile,
+                    total_chunks: blob.total_chunks,
+                    result,
+                },
+            )
+        })
+        .collect()
+}
+
+fn decode_tile(
+    reader: &MmapReader,
+    descriptor: TileDescriptor,
+    limit: usize,
+    mark_withheld: &HashSet<(u32, u32)>,
+    v2_papers: &BTreeMap<[u8; 32], V2Paper>,
+) -> TileContent {
+    let mut content = TileContent {
+        total_records: descriptor.record_count as u64,
+        descriptor,
+        records: Vec::new(),
+        truncated: false,
+        withheld_count: 0,
+        unreadable: None,
+    };
+    let idx = content.descriptor.index;
+    let (hdr, payload) = match reader.try_get_tile(idx as usize) {
+        Ok(v) => v,
+        Err(e) => {
+            content.unreadable = Some(format!("tile read failed: {e}"));
+            return content;
+        }
+    };
+    if s3a_engine::check_tile_header_crc(&hdr).is_err() {
+        content.unreadable = Some(format!("tile {idx} header CRC mismatch"));
+        return content;
+    }
+    let plen = hdr.payload_bytes as usize;
+    if plen > payload.len() {
+        content.unreadable = Some(format!(
+            "tile {idx} payload_bytes {plen} exceeds tile payload {}",
+            payload.len()
+        ));
+        return content;
+    }
+    let data = &payload[..plen];
+    if !(s3a_engine::is_legacy_tile(&hdr) && hdr.data_crc32 == 0)
+        && crc32c::crc32c(data) != hdr.data_crc32
+    {
+        content.unreadable = Some(format!("tile {idx} payload CRC mismatch"));
+        return content;
+    }
+
+    let decoded: Result<Vec<TileRecordContent>, String> = match hdr.tile_type {
+        ScholarTileType::HUMAN_LRS => decode_pod::<HumanLrsRecord>(data, "human_lrs", |r| {
+            vec![
+                t("session_uuid", session_hex(r.session_uuid)),
+                u("timestamp_sec", r.timestamp_sec),
+                u("actor_hash", r.actor_hash),
+                u("verb_id", r.verb_id as u64),
+                f("decision_score", r.decision_score),
+                coord("ai_trace_coord", r.ai_trace_coord),
+                u("object_hash", r.object_hash as u64),
+                u("flags", r.flags as u64),
+                b("tombstone", r.is_tombstone()),
+            ]
+        }),
+        ScholarTileType::AI_TRACE_LOG => decode_pod::<AiTraceRecord>(data, "ai_trace", |r| {
+            vec![
+                t("session_uuid", session_hex(r.session_uuid)),
+                u("timestamp_sec", r.timestamp_sec),
+                u("agent_id", r.agent_id),
+                u("step_type", r.step_type as u64),
+                t("step_type_name", step_type_name(r.step_type)),
+                f("confidence", r.confidence),
+                coord("human_coord", r.human_coord),
+                u("hilbert_index", r.hilbert_index as u64),
+                u("flags", r.flags as u64),
+                b("tombstone", r.is_tombstone()),
+            ]
+        }),
+        ScholarTileType::ACADEMIC_PAPERS => {
+            decode_corpus_tile(idx, hdr.record_layout_version, data, v2_papers)
+        }
+        ScholarTileType::AGENT_REGISTRY => {
+            decode_pod::<AgentRegistryRecord>(data, "agent_registry", |r| {
+                vec![
+                    u("agent_id", r.agent_id),
+                    u("xapi_profile_iri_hash", r.xapi_profile_iri_hash),
+                    u("owl_ontology_iri_hash", r.owl_ontology_iri_hash),
+                    u("allowed_verb_mask", r.allowed_verb_mask as u64),
+                    u("allowed_tool_mask", r.allowed_tool_mask as u64),
+                    u("denied_tool_mask", r.denied_tool_mask as u64),
+                    u("agent_kind", r.agent_kind as u64),
+                    u("flags", r.flags as u64),
+                    b("active", r.flags & AGENT_FLAG_ACTIVE != 0),
+                    b(
+                        "requires_human_gate",
+                        r.flags & AGENT_FLAG_REQUIRES_HUMAN_GATE != 0,
+                    ),
+                    b("disabled", r.flags & AGENT_FLAG_DISABLED != 0),
+                    u("version", r.version),
+                    b("legacy_unstamped", r.is_legacy_unstamped()),
+                ]
+            })
+        }
+        TileType::MANIFEST => decode_text(data, "manifest_text"),
+        TileType::PROVENANCE => decode_text(data, "provenance_text"),
+        other => Err(format!(
+            "no content decoder for tile type {other} yet"
+        )),
+    };
+    match decoded {
+        Ok(records) => {
+            let mut kept = Vec::new();
+            for rec in records {
+                if mark_withheld.contains(&(idx, rec.record_index)) {
+                    content.withheld_count += 1;
+                } else {
+                    kept.push(rec);
+                }
+            }
+            content.total_records = kept.len() as u64;
+            content.truncated = kept.len() > limit;
+            kept.truncate(limit);
+            content.records = kept;
+        }
+        Err(why) => {
+            content.unreadable = Some(why);
+        }
+    }
+    content
+}
+
+fn decode_pod<T: bytemuck::Pod>(
+    data: &[u8],
+    kind: &'static str,
+    fields: impl Fn(&T) -> Fields,
+) -> Result<Vec<TileRecordContent>, String> {
+    let records = bytemuck::try_cast_slice::<u8, T>(data).map_err(|e| {
+        format!(
+            "{kind} payload {} byte(s) is not whole {}-byte records: {e}",
+            data.len(),
+            std::mem::size_of::<T>()
+        )
+    })?;
+    Ok(records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| TileRecordContent {
+            record_index: i as u32,
+            kind,
+            fields: fields(r),
+        })
+        .collect())
+}
+
+fn decode_text(data: &[u8], kind: &'static str) -> Result<Vec<TileRecordContent>, String> {
+    match std::str::from_utf8(data) {
+        Ok(s) => Ok(vec![TileRecordContent {
+            record_index: 0,
+            kind,
+            fields: vec![t("text", s.to_string())],
+        }]),
+        Err(_) => Err(format!("{kind} payload is not UTF-8")),
+    }
+}
+
+fn decode_corpus_tile(
+    idx: u32,
+    layout_version: u32,
+    data: &[u8],
+    v2_papers: &BTreeMap<[u8; 32], V2Paper>,
+) -> Result<Vec<TileRecordContent>, String> {
+    if layout_version <= 1 {
+        return decode_pod::<AcademicPaperRecord>(data, "academic_paper", |r| {
+            vec![
+                u("paper_id", r.paper_id),
+                u("timestamp_sec", r.timestamp_sec),
+                u("hilbert_index", r.hilbert_index),
+                f("topic_x", r.topic_x),
+                f("topic_y", r.topic_y),
+                f("topic_z", r.topic_z),
+                u("citation_count", r.citation_count as u64),
+                u("year", r.year as u64),
+                u("venue_id", r.venue_id as u64),
+                u("open_access_flag", r.open_access_flag as u64),
+                u("warning_count", r.warning_count as u64),
+                u("doi_prefix_hash", r.doi_prefix_hash),
+                u("flags", r.flags),
+                b("tombstone", r.is_tombstone()),
+                b("source_openalex", r.is_openalex_source()),
+            ]
+        });
+    }
+    if layout_version != 2 {
+        return Err(format!(
+            "tile {idx} corpus layout version {layout_version} unsupported"
+        ));
+    }
+    let bsz = std::mem::size_of::<ScholarPaperBlobHeader>();
+    if data.len() < bsz {
+        return Err(format!("tile {idx} v2 payload shorter than blob header"));
+    }
+    let blob: ScholarPaperBlobHeader = bytemuck::pod_read_unaligned(&data[..bsz]);
+    let Some(paper) = v2_papers.get(&blob.sha256_hash) else {
+        return Err(format!("tile {idx} v2 chunk could not be reassembled"));
+    };
+    if blob.chunk_index != 0 {
+        return Err(format!(
+            "chunk {} of {} of a v2 paper record; record emitted on tile {}",
+            blob.chunk_index, paper.total_chunks, paper.first_tile
+        ));
+    }
+    match &paper.result {
+        Ok(p) => Ok(vec![TileRecordContent {
+            record_index: 0,
+            kind: "scholar_paper",
+            fields: scholar_paper_fields(p),
+        }]),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+fn scholar_paper_fields(p: &ScholarPaperRecord) -> Fields {
+    vec![
+        t("key", p.key.clone()),
+        opt_text("doi", &p.doi),
+        (
+            "aliases".to_string(),
+            RecordFieldValue::List(
+                p.aliases.iter().cloned().map(RecordFieldValue::Text).collect(),
+            ),
+        ),
+        opt_text("title", &p.title),
+        (
+            "authors".to_string(),
+            RecordFieldValue::List(
+                p.authors
+                    .iter()
+                    .map(|a| {
+                        RecordFieldValue::Object(vec![
+                            t("name", a.name.clone()),
+                            opt_text("orcid", &a.orcid),
+                            opt_text("affiliation", &a.affiliation),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        opt_text("abstract_text", &p.abstract_text),
+        opt_text("venue", &p.venue),
+        (
+            "year".to_string(),
+            p.year.map(|y| RecordFieldValue::U64(y as u64)).unwrap_or(RecordFieldValue::Null),
+        ),
+        opt_text("language", &p.language),
+        opt_text("license", &p.license),
+        opt_text("source_url", &p.source_url),
+        opt_text("published_date", &p.published_date),
+    ]
+}
+
+fn step_type_name(step_type: u32) -> &'static str {
+    match step_type {
+        STEP_REASONING => "reasoning",
+        STEP_TOOL_CALL => "tool_call",
+        STEP_CLAIM => "claim",
+        STEP_NOTE => "note",
+        STEP_HALLUCINATION => "hallucination",
+        _ => "unknown",
+    }
+}

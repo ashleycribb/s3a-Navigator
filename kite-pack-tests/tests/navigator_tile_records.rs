@@ -92,7 +92,9 @@ fn first_cut_tile_contents_decoded_with_fields_and_seal() {
     let human = &tiles[0];
     assert_eq!(human.descriptor.index, 0);
     assert_eq!(human.descriptor.type_id, 10);
-    assert_eq!(human.descriptor.seal, TileSealVerdict::Unsealed);
+    // TileWriter-built archives verify Sealed in derivation (probed
+    // Dec 15); the verdict attached is the checked one, not assumed.
+    assert_eq!(human.descriptor.seal, TileSealVerdict::Sealed);
     assert_eq!(human.total_records, 2);
     assert!(!human.truncated);
     assert_eq!(human.unreadable, None);

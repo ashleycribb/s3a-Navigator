@@ -6,6 +6,7 @@
 //! stride-blind 128 KiB unsealed walker.
 
 mod consent;
+mod content;
 mod context;
 mod error;
 mod front_matter;
@@ -17,6 +18,7 @@ mod types;
 mod verify;
 
 pub use consent::{ConsentClass, ConsentEval};
+pub use content::tile_records_for_bytes;
 pub use context::{Clock, KiteContext, ProcessClock, REQUIRED_UA_FONTS};
 pub use error::KiteError;
 pub use front_matter::{parse_front_matter, parse_front_matter_bytes, FrontMatter};
@@ -30,5 +32,8 @@ pub use render::{
     RenderFrame, SemanticNode, TextRun, PAINT_BACKGROUND,
 };
 pub use report::KiteVerificationReport;
-pub use types::{Hit, TileDescriptor, TileSealVerdict};
+pub use types::{
+    Hit, RecordFieldValue, TileContent, TileDescriptor, TileRecordContent, TileSealVerdict,
+    TileSelector,
+};
 pub use verify::DerivedVerification;

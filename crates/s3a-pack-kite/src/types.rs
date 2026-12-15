@@ -114,3 +114,54 @@ pub(crate) struct EdgeDeviceInfo {
     pub hardware_model: String,
     pub firmware_version: [u16; 4],
 }
+
+/// Which tiles a content read selects (Navigator, Dec 15, 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileSelector {
+    All,
+    Index(u32),
+    Type(u32),
+}
+
+/// One stored record field value, as decoded. No formatting loss:
+/// integers stay integers, text stays text, nested v2 paper fields
+/// keep their shape.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordFieldValue {
+    Null,
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Text(String),
+    List(Vec<RecordFieldValue>),
+    Object(Vec<(String, RecordFieldValue)>),
+}
+
+/// One decoded record from a tile: its index within the tile, its
+/// kind, and its fields as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileRecordContent {
+    pub record_index: u32,
+    pub kind: &'static str,
+    pub fields: Vec<(String, RecordFieldValue)>,
+}
+
+/// Decoded contents of one tile (Navigator, Dec 15, 2026): the tile
+/// descriptor (type/record-count/size/seal verdict) plus records up
+/// to the caller's limit. `unreadable` states why contents could not
+/// be decoded (unknown type, CRC mismatch, unsupported layout) —
+/// records are never fabricated. Records withheld by a
+/// consent-withdrawn mark are excluded and counted, matching
+/// `scholar_paper_records`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileContent {
+    pub descriptor: TileDescriptor,
+    pub records: Vec<TileRecordContent>,
+    /// Decoded records attributable to this tile before the limit
+    /// (withheld records excluded; see `withheld_count`).
+    pub total_records: u64,
+    pub truncated: bool,
+    pub withheld_count: u32,
+    pub unreadable: Option<String>,
+}
