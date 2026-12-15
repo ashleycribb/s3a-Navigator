@@ -898,11 +898,14 @@ pub fn tile_descriptors_for_bytes(
             format!("Unsupported file version: {}", header.version),
         ));
     }
-    if unsupported_banner(&header).is_some() {
+    if unsupported_banner(&header).is_some() || crate::packed::has_unknown_flags(&header) {
         return Err(KiteError::new(
             "unsupported",
             "tile descriptors are not defined for an unsupported archive",
         ));
+    }
+    if crate::packed::is_packed(&header) {
+        return Ok(crate::packed::packed_descriptors(bytes, &header));
     }
     let reader = MmapReader::from_bytes(bytes)
         .map_err(|e| KiteError::new("invalid_magic", format!("MmapReader::from_bytes: {e}")))?;
@@ -1153,7 +1156,7 @@ fn unsupported_handle(max_frame_pixels: u64, banner: String) -> Handle {
     }
 }
 
-fn active_header(bytes: &[u8]) -> Option<FileHeader> {
+pub(crate) fn active_header(bytes: &[u8]) -> Option<FileHeader> {
     if bytes.len() < FILE_HEADER_SLOT_B_OFFSET + FILE_HEADER_SLOT_SIZE {
         return None;
     }

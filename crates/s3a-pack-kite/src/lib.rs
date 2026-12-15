@@ -11,6 +11,7 @@ mod context;
 mod error;
 mod front_matter;
 mod open;
+mod packed;
 mod page;
 mod render;
 mod report;

@@ -107,8 +107,24 @@ records never fabricated). Default limit is 100 records per tile;
 `--limit` changes it. Decoders today: Tile 10 human LRS, 11 AI
 trace, 12 corpus (v1 paper metadata and v2 paper JSON, reassembled
 across chunk tiles and emitted on the chunk-0 tile), 18 agent
-registry, 78 manifest text, provenance text. Other types and Edge
+registry, 23 document store (key/kind/timestamp; text kinds carry
+content_text, binary/chunk data carries length + SHA-256), 78
+manifest text, provenance text. Other types and Edge
 tiles report `unreadable` with the reason. Payload CRC is checked
 before decoding; records withheld by a consent-withdrawn mark are
 excluded and counted, matching the pack's paper enumeration.
 Read-only; records mode implies JSON and bypasses the GPUI window.
+
+## Packed-slots archives (0x0040, Dec 15, 2026 iteration)
+
+Header flag `FLAG_PACKED_SLOTS` (0x0040, prompt 010) stores tiles
+back-to-back at slab size classes (4–128 KiB) instead of one
+128 KiB stride each — the slab/media family (`video.s3a`,
+`video-sealed.s3a`). The pinned engine predates the flag, so the
+pack walks packed slots itself for descriptors and records; the
+manifest lists every engine tile and states trailing bytes as
+"seal trailer or torn tail" instead of mislabeling them torn.
+Seal verdicts stay honest: a packed seal trailer this reader
+cannot verify reports `unverified` (NotChecked), never sealed;
+no trailer reports `unsealed`. Unknown header flag bits beyond
+0x007f are still rejected.

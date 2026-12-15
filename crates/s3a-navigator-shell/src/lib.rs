@@ -59,6 +59,7 @@ pub fn tile_kind_label(type_id: Option<u32>) -> &'static str {
         Some(11) => "AI trace",
         Some(12) => "Corpus",
         Some(18) => "Agent registry",
+        Some(23) => "Document store",
         Some(78) => "Manifest",
         Some(_) => "Tile",
         None => "Tile (type not yet verified)",
@@ -97,7 +98,11 @@ impl VaultView {
             self.name,
             self.rows.len(),
             first_cut,
-            if self.torn_tail { ", torn tail present" } else { "" }
+            if self.torn_tail {
+                ", torn tail present"
+            } else {
+                ""
+            }
         )
     }
 
@@ -111,7 +116,9 @@ impl VaultView {
                 "  [{:>3}] {:<28} type={} records={} bytes={} seal={}\n",
                 row.index,
                 row.kind_label,
-                row.type_id.map(|t| t.to_string()).unwrap_or_else(|| "?".into()),
+                row.type_id
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "?".into()),
                 row.record_count
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "?".into()),
@@ -353,14 +360,8 @@ impl Manifest {
         out.push_str(&format!("  \"magic_valid\": {},\n", self.magic_valid));
         out.push_str(&format!("  \"header_valid\": {},\n", self.header_valid));
         out.push_str(&format!("  \"torn_tail\": {},\n", self.torn_tail));
-        out.push_str(&format!(
-            "  \"trailing_bytes\": {},\n",
-            self.trailing_bytes
-        ));
-        out.push_str(&format!(
-            "  \"tile_slot_count\": {},\n",
-            self.tiles.len()
-        ));
+        out.push_str(&format!("  \"trailing_bytes\": {},\n", self.trailing_bytes));
+        out.push_str(&format!("  \"tile_slot_count\": {},\n", self.tiles.len()));
         out.push_str(&format!(
             "  \"descriptor_source\": \"{}\",\n",
             self.descriptor_source
@@ -463,9 +464,7 @@ where
         let mut value = |flag: &str| -> Result<String, String> {
             match &inline {
                 Some(v) => Ok(v.clone()),
-                None => iter
-                    .next()
-                    .ok_or_else(|| format!("{flag} expects a value")),
+                None => iter.next().ok_or_else(|| format!("{flag} expects a value")),
             }
         };
         match flag.as_str() {
@@ -553,26 +552,50 @@ pub trait TileDescriptorSource {
     fn descriptors(&self, bytes: &[u8]) -> Result<Vec<EngineTile>, String>;
 }
 
+/// FLAG_PACKED_SLOTS (0x0040) in the file header flags (u16 LE at
+/// offset 6): tiles back-to-back at slab size classes, so tile count
+/// can exceed 128 KiB stride slots.
+fn is_packed_slots(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && u16::from_le_bytes([bytes[6], bytes[7]]) & 0x0040 != 0
+}
+
 /// Merge engine descriptors into a slot-enumeration manifest: known
 /// tiles gain type/kind/first-cut/record-count and their verified seal
 /// state. Duplicate or out-of-range descriptors warn and do not apply;
-/// tiles without a descriptor keep honest nulls/unverified.
-pub fn manifest_with_descriptors(
-    path: &str,
-    bytes: &[u8],
-    descriptors: &[EngineTile],
-) -> Manifest {
+/// tiles without a descriptor keep honest nulls/unverified. Packed
+/// archives list every engine tile (count can exceed stride slots).
+
+pub fn manifest_with_descriptors(path: &str, bytes: &[u8], descriptors: &[EngineTile]) -> Manifest {
     let mut manifest = manifest_for_bytes(path, bytes);
     if descriptors.is_empty() {
         return manifest;
     }
     manifest.descriptor_source = "engine";
+    let packed = is_packed_slots(bytes);
+    if packed {
+        // Stride slot enumeration is meaningless for packed layout;
+        // engine descriptors are the tile list, and bytes past the
+        // packed tiles are the seal trailer (or a torn tail the
+        // descriptor walk stopped at) — stated, not mislabeled torn.
+        manifest.tiles.clear();
+        manifest.warnings.retain(|w| !w.starts_with("torn tail:"));
+        let packed_bytes: u64 = descriptors.iter().filter_map(|d| d.size_bytes).sum();
+        let trailing = (bytes.len() as u64).saturating_sub(FILE_HEADER_SIZE as u64 + packed_bytes);
+        manifest.trailing_bytes = trailing;
+        manifest.torn_tail = false;
+        if trailing != 0 {
+            manifest.warnings.push(format!(
+                "{trailing} trailing byte(s) after packed tiles (seal trailer or torn tail)"
+            ));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     for d in descriptors {
         if !seen.insert(d.index) {
-            manifest
-                .warnings
-                .push(format!("duplicate descriptor for tile {}; ignored", d.index));
+            manifest.warnings.push(format!(
+                "duplicate descriptor for tile {}; ignored",
+                d.index
+            ));
             continue;
         }
         match manifest.tiles.iter_mut().find(|t| t.index == d.index) {
@@ -586,12 +609,22 @@ pub fn manifest_with_descriptors(
                 }
                 tile.seal_state = d.seal.to_seal_state().label();
             }
+            None if packed => manifest.tiles.push(ManifestTile {
+                index: d.index,
+                type_id: Some(d.type_id),
+                kind: Some(tile_kind_label(Some(d.type_id))),
+                first_cut: Some(is_first_cut(Some(d.type_id))),
+                record_count: d.record_count,
+                size_bytes: d.size_bytes.unwrap_or(0),
+                seal_state: d.seal.to_seal_state().label(),
+            }),
             None => manifest.warnings.push(format!(
                 "descriptor for tile {} has no matching slot; ignored",
                 d.index
             )),
         }
     }
+    manifest.tiles.sort_by_key(|t| t.index);
     manifest
 }
 
@@ -603,6 +636,19 @@ pub fn vault_view_with_descriptors(
     descriptors: &[EngineTile],
 ) -> Result<VaultView, ShellError> {
     let base = inspect_s3a_bytes(name, bytes)?;
+    if is_packed_slots(bytes) && !descriptors.is_empty() {
+        let tiles = descriptors
+            .iter()
+            .map(|d| TileDescriptor {
+                index: d.index,
+                type_id: Some(d.type_id),
+                record_count: d.record_count,
+                size_bytes: d.size_bytes.unwrap_or(0),
+                seal: d.seal.to_seal_state(),
+            })
+            .collect();
+        return Ok(build_vault_view(name, tiles, false));
+    }
     let mut seen = std::collections::HashSet::new();
     let tiles = base
         .rows
@@ -652,9 +698,7 @@ impl TileDescriptorSource for PackTileDescriptorSource {
                 seal: match d.seal {
                     s3a_pack_kite::TileSealVerdict::Sealed => EngineSeal::VerifiedSealed,
                     s3a_pack_kite::TileSealVerdict::Unsealed => EngineSeal::VerifiedUnsealed,
-                    s3a_pack_kite::TileSealVerdict::SealFailed => {
-                        EngineSeal::VerificationFailed
-                    }
+                    s3a_pack_kite::TileSealVerdict::SealFailed => EngineSeal::VerificationFailed,
                     s3a_pack_kite::TileSealVerdict::NotChecked => EngineSeal::NotChecked,
                 },
             })
@@ -842,9 +886,7 @@ fn convert_value(v: s3a_pack_kite::RecordFieldValue) -> RecordFieldValue {
         P::I64(n) => RecordFieldValue::I64(n),
         P::F64(n) => RecordFieldValue::F64(n),
         P::Text(s) => RecordFieldValue::Text(s),
-        P::List(items) => {
-            RecordFieldValue::List(items.into_iter().map(convert_value).collect())
-        }
+        P::List(items) => RecordFieldValue::List(items.into_iter().map(convert_value).collect()),
         P::Object(fields) => RecordFieldValue::Object(
             fields
                 .into_iter()
@@ -984,7 +1026,11 @@ impl RecordsReport {
                     }
                     out.push_str("    ]}");
                 }
-                out.push_str(if i + 1 < self.tiles.len() { ",\n" } else { "\n" });
+                out.push_str(if i + 1 < self.tiles.len() {
+                    ",\n"
+                } else {
+                    "\n"
+                });
             }
             out.push_str("  ],\n");
         }
