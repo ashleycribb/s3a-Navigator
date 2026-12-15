@@ -153,3 +153,26 @@ SHA-256/total_bytes with `hash_verified` true/false stated honestly.
 Hash-verification failure writes nothing and exits nonzero. Missing
 index/type/key is an error, never an empty success. Read-only on the
 archive; zero new dependencies.
+
+## Researcher corpus front-end (`--corpus`, Dec 15, 2026 iteration)
+
+Ashley's Orange ML example: the researcher deals with the front end,
+not the backend, in three visible workflow stages — record the data,
+clean the data, interpret with analysis and reporting. Each stage is
+inspectable like an Orange widget.
+
+```sh
+s3a-navigator --corpus <file.s3a>
+```
+
+Emits versioned JSON (`schema: s3a-navigator-corpus`, `schema_version: 1`)
+with `record` (papers collected from Tile 12 v1/v2 and document-store
+papers, provenance and seal state attached, withheld/deleted counted),
+`clean` (duplicate groups by DOI/title, missing abstract/year/authors/
+title, unreadable tiles — surfaced as named decisions for the human,
+nothing silently dropped), and `interpret` (counts by year and venue,
+abstract coverage with denominator, ready-for-analysis set with its
+definition stated). Every count is traceable to record keys. The
+headless text view and GPUI window render the same three stages as a
+corpus panel under the tile list when the archive holds papers.
+Read-only; corpus mode implies JSON and bypasses the GPUI window.

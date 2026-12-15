@@ -425,6 +425,9 @@ pub struct CliArgs {
     pub limit: usize,
     /// Tape-catalog selective unpack selector (`--extract`).
     pub extract: Option<ExtractSelector>,
+    /// Researcher corpus front-end mode (`--corpus`): record ->
+    /// clean -> interpret stages as JSON (implies JSON).
+    pub corpus: bool,
     /// Extract output path (`--out`); `-` = bytes to stdout,
     /// receipt JSON to stderr.
     pub out: Option<String>,
@@ -455,6 +458,7 @@ where
     let mut tile_type: Option<u32> = None;
     let mut limit = DEFAULT_RECORD_LIMIT;
     let mut extract: Option<ExtractSelector> = None;
+    let mut corpus = false;
     let mut out: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
     let mut iter = args.into_iter().map(|s| s.as_ref().to_string()).peekable();
@@ -489,6 +493,7 @@ where
                 records = true;
                 limit = parse_u32("--limit", &value("--limit")?)? as usize;
             }
+            "--corpus" => corpus = true,
             "--extract" => {
                 extract = Some(ExtractSelector::parse(&value("--extract")?)?);
             }
@@ -504,6 +509,12 @@ where
     if tile.is_some() && tile_type.is_some() {
         return Err("--tile and --type cannot be combined".to_string());
     }
+    if corpus && records {
+        return Err("--corpus cannot be combined with records mode".to_string());
+    }
+    if corpus && extract.is_some() {
+        return Err("--corpus cannot be combined with --extract".to_string());
+    }
     if extract.is_some() && records {
         return Err("--extract cannot be combined with records mode".to_string());
     }
@@ -516,16 +527,17 @@ where
     match paths.len() {
         1 => Ok(CliArgs {
             path: parse_args(paths)?,
-            json: json || records,
+            json: json || records || corpus,
             records,
             tile,
             tile_type,
             limit,
             extract,
+            corpus,
             out,
         }),
         _ => Err(
-            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N] [--extract index:N|type:N|key:KEY --out PATH] <file.s3a>"
+            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N]  [--corpus] [--extract index:N|type:N|key:KEY --out PATH] <file.s3a>"
                 .to_string(),
         ),
     }
@@ -1340,6 +1352,811 @@ impl ExtractReceipt {
             }
             out.push_str("  ],\n");
         }
+        out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
+        out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Researcher corpus front-end (Navigator, Dec 15, 2026; Ashley's
+/// Orange ML example): the researcher deals with the front end, not
+/// the backend, in three visible workflow stages — record the data,
+/// clean the data, interpret with analysis and reporting. Each stage
+/// is inspectable like an Orange widget; every count carries its
+/// denominator and the record keys behind it. Cleaning surfaces
+/// decisions for the human; nothing is silently dropped or repaired.
+pub const CORPUS_SCHEMA: &str = "s3a-navigator-corpus";
+pub const CORPUS_SCHEMA_VERSION: u32 = 1;
+
+/// One paper as the researcher sees it, normalized from Tile 12
+/// corpus records (v1 metadata / v2 scholar paper) or Tile 23
+/// document-store papers. Provenance (tile, record, seal) rides
+/// along; absent fields stay absent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorpusPaper {
+    pub key: String,
+    pub title: Option<String>,
+    pub doi: Option<String>,
+    pub authors: Vec<String>,
+    pub year: Option<u32>,
+    pub venue: Option<String>,
+    pub has_abstract: bool,
+    /// Where the paper was read from: "tile12-v1", "tile12-v2", or
+    /// "document-store".
+    pub source: &'static str,
+    pub tile_index: u32,
+    pub record_index: u32,
+    pub seal_state: &'static str,
+}
+
+/// Stage 1 — Record: what was collected, with provenance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorpusRecordStage {
+    pub paper_count: usize,
+    pub corpus_tiles: usize,
+    pub document_tiles: usize,
+    /// Consent-withheld records excluded by the pack layer, counted.
+    pub withheld_count: u32,
+    /// Deleted/tombstoned papers: counted and named in Clean
+    /// decisions, not listed as papers.
+    pub deleted_count: usize,
+    pub papers: Vec<CorpusPaper>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    /// "same doi: ..." or "same title: ...".
+    pub reason: String,
+    pub keys: Vec<String>,
+}
+
+/// Stage 2 — Clean: problems surfaced as human decisions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorpusCleanStage {
+    pub duplicate_groups: Vec<DuplicateGroup>,
+    pub missing_abstract: Vec<String>,
+    pub missing_year: Vec<String>,
+    pub missing_authors: Vec<String>,
+    pub missing_title: Vec<String>,
+    pub withheld_count: u32,
+    /// Corpus/document tiles that could not be read, with reasons.
+    pub unreadable: Vec<String>,
+    /// Named decisions for the researcher, in plain language.
+    pub decisions: Vec<String>,
+}
+
+/// Stage 3 — Interpret: analysis counts, traceable to keys.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorpusInterpretStage {
+    /// (year, count, keys), year ascending. Papers without a year
+    /// are in Clean, not silently bucketed here.
+    pub by_year: Vec<(u32, usize, Vec<String>)>,
+    /// (venue, count, keys), count descending then venue.
+    pub by_venue: Vec<(String, usize, Vec<String>)>,
+    /// (with abstract, total papers) — denominator always stated.
+    pub abstract_coverage: (usize, usize),
+    /// Complete papers (title, year, authors, abstract) excluding
+    /// duplicate copies after the first occurrence. The definition
+    /// travels with the number.
+    pub ready_for_analysis: Vec<String>,
+    pub ready_definition: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorpusReport {
+    pub path: String,
+    pub name: String,
+    pub record: CorpusRecordStage,
+    pub clean: CorpusCleanStage,
+    pub interpret: CorpusInterpretStage,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn field<'a>(rec: &'a TileRecord, name: &str) -> Option<&'a RecordFieldValue> {
+    rec.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+fn field_text(rec: &TileRecord, name: &str) -> Option<String> {
+    match field(rec, name) {
+        Some(RecordFieldValue::Text(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn field_u64(rec: &TileRecord, name: &str) -> Option<u64> {
+    match field(rec, name) {
+        Some(RecordFieldValue::U64(n)) => Some(*n),
+        Some(RecordFieldValue::I64(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+fn field_bool(rec: &TileRecord, name: &str) -> bool {
+    matches!(field(rec, name), Some(RecordFieldValue::Bool(true)))
+}
+
+/// Minimal top-level JSON field extraction for document-store paper
+/// content (title/doi/year/journal/abstract strings, authors string
+/// list). Hand-rolled to keep zero new dependencies; only the named
+/// fields are read, anything unparseable yields absent fields, never
+/// invented values.
+fn json_top_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search = json;
+    loop {
+        let pos = search.find(&needle)?;
+        let rest = search[pos + needle.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                return parse_json_string(rest).map(|(s, _)| s);
+            }
+            return None;
+        }
+        search = &search[pos + needle.len()..];
+    }
+}
+
+fn parse_json_string(s: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, i + 1)),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, other)) => out.push(other),
+                None => return None,
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn json_top_u32(json: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = json[pos + needle.len()..].trim_start().strip_prefix(':')?;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn json_top_string_list(json: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let Some(rest) = json[pos + needle.len()..].trim_start().strip_prefix(':') else {
+        return Vec::new();
+    };
+    let Some(mut rest) = rest.trim_start().strip_prefix('[') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with(']') || rest.is_empty() {
+            break;
+        }
+        if let Some(stripped) = rest.strip_prefix(',') {
+            rest = stripped;
+            continue;
+        }
+        if let Some(stripped) = rest.strip_prefix('"') {
+            match parse_json_string(stripped) {
+                Some((s, used)) => {
+                    out.push(s);
+                    rest = &stripped[used..];
+                }
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn normalize_doi(doi: &str) -> String {
+    let d = doi.trim().to_lowercase();
+    let d = d
+        .strip_prefix("https://doi.org/")
+        .or_else(|| d.strip_prefix("http://doi.org/"))
+        .or_else(|| d.strip_prefix("doi:"))
+        .unwrap_or(&d);
+    d.trim().to_string()
+}
+
+fn normalize_title(title: &str) -> String {
+    title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Build the three-stage corpus report from decoded tiles (Tile 12
+/// corpus and Tile 23 document store; other tiles ignored). Pure:
+/// the same model renders as JSON, text, and the GPUI panel.
+pub fn build_corpus_report(path: &str, tiles: &[RecordsTile]) -> CorpusReport {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let mut papers: Vec<CorpusPaper> = Vec::new();
+    let mut corpus_tiles = 0usize;
+    let mut document_tiles = 0usize;
+    let mut withheld_count = 0u32;
+    let mut deleted: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for tile in tiles {
+        match tile.type_id {
+            Some(12) => corpus_tiles += 1,
+            Some(23) => document_tiles += 1,
+            _ => continue,
+        }
+        withheld_count += tile.withheld_count;
+        if tile.truncated {
+            warnings.push(format!(
+                "tile {} records truncated in source read; corpus counts cover returned records only",
+                tile.index
+            ));
+        }
+        if let Some(why) = &tile.unreadable {
+            // V2 chunk tiles state where the record was emitted;
+            // that is layout, not a cleaning problem.
+            if !why.contains("record emitted on tile") {
+                unreadable.push(format!(
+                    "tile {} (type {}): {why}",
+                    tile.index,
+                    tile.type_id.unwrap_or(0)
+                ));
+            }
+        }
+        for rec in &tile.records {
+            match (tile.type_id, rec.kind) {
+                (Some(12), "scholar_paper") => {
+                    let authors = match field(rec, "authors") {
+                        Some(RecordFieldValue::List(items)) => items
+                            .iter()
+                            .filter_map(|a| match a {
+                                RecordFieldValue::Object(fields) => fields
+                                    .iter()
+                                    .find(|(n, _)| n == "name")
+                                    .and_then(|(_, v)| match v {
+                                        RecordFieldValue::Text(s) => Some(s.clone()),
+                                        _ => None,
+                                    }),
+                                RecordFieldValue::Text(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    papers.push(CorpusPaper {
+                        key: field_text(rec, "key")
+                            .unwrap_or_else(|| format!("tile{}:record{}", tile.index, rec.record_index)),
+                        title: field_text(rec, "title"),
+                        doi: field_text(rec, "doi"),
+                        authors,
+                        year: field_u64(rec, "year").filter(|y| *y > 0).map(|y| y as u32),
+                        venue: field_text(rec, "venue"),
+                        has_abstract: field_text(rec, "abstract_text").is_some(),
+                        source: "tile12-v2",
+                        tile_index: tile.index,
+                        record_index: rec.record_index,
+                        seal_state: tile.seal_state,
+                    });
+                }
+                (Some(12), "academic_paper") => {
+                    let paper_id = field_u64(rec, "paper_id").unwrap_or(0);
+                    let key = format!("paper:{paper_id}");
+                    if field_bool(rec, "tombstone") {
+                        deleted.push(key);
+                        continue;
+                    }
+                    papers.push(CorpusPaper {
+                        key,
+                        title: None,
+                        doi: None,
+                        authors: Vec::new(),
+                        year: field_u64(rec, "year").filter(|y| *y > 0).map(|y| y as u32),
+                        venue: None,
+                        has_abstract: false,
+                        source: "tile12-v1",
+                        tile_index: tile.index,
+                        record_index: rec.record_index,
+                        seal_state: tile.seal_state,
+                    });
+                }
+                (Some(23), "document") => {
+                    let Some(key) = field_text(rec, "key") else {
+                        continue;
+                    };
+                    if !key.starts_with("paper:") {
+                        continue;
+                    }
+                    if field_bool(rec, "deleted") {
+                        deleted.push(key);
+                        continue;
+                    }
+                    let content = field_text(rec, "content_text").unwrap_or_default();
+                    papers.push(CorpusPaper {
+                        key,
+                        title: json_top_string(&content, "title"),
+                        doi: json_top_string(&content, "doi"),
+                        authors: json_top_string_list(&content, "authors"),
+                        year: json_top_u32(&content, "year").filter(|y| *y > 0),
+                        venue: json_top_string(&content, "journal")
+                            .or_else(|| json_top_string(&content, "venue")),
+                        has_abstract: json_top_string(&content, "abstract")
+                            .or_else(|| json_top_string(&content, "abstract_text"))
+                            .is_some(),
+                        source: "document-store",
+                        tile_index: tile.index,
+                        record_index: rec.record_index,
+                        seal_state: tile.seal_state,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Clean: duplicates by normalized DOI, then normalized title for
+    // papers not already grouped by DOI. Groups keep every key.
+    let mut duplicate_groups: Vec<DuplicateGroup> = Vec::new();
+    let mut grouped: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let group_by = |papers: &[CorpusPaper],
+                        key_of: &dyn Fn(&CorpusPaper) -> Option<String>,
+                        label: &str,
+                        groups: &mut Vec<DuplicateGroup>,
+                        grouped: &mut std::collections::HashSet<usize>| {
+        let mut by_value: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, p) in papers.iter().enumerate() {
+            if grouped.contains(&i) {
+                continue;
+            }
+            if let Some(v) = key_of(p) {
+                match by_value.iter_mut().find(|(existing, _)| *existing == v) {
+                    Some((_, idxs)) => idxs.push(i),
+                    None => by_value.push((v, vec![i])),
+                }
+            }
+        }
+        for (value, idxs) in by_value {
+            if idxs.len() > 1 {
+                for i in &idxs {
+                    grouped.insert(*i);
+                }
+                groups.push(DuplicateGroup {
+                    reason: format!("same {label}: {value}"),
+                    keys: idxs.iter().map(|i| papers[*i].key.clone()).collect(),
+                });
+            }
+        }
+    };
+    group_by(
+        &papers,
+        &|p| p.doi.as_deref().map(normalize_doi),
+        "doi",
+        &mut duplicate_groups,
+        &mut grouped,
+    );
+    group_by(
+        &papers,
+        &|p| p.title.as_deref().map(normalize_title),
+        "title",
+        &mut duplicate_groups,
+        &mut grouped,
+    );
+
+    let missing_abstract: Vec<String> = papers
+        .iter()
+        .filter(|p| !p.has_abstract)
+        .map(|p| p.key.clone())
+        .collect();
+    let missing_year: Vec<String> = papers
+        .iter()
+        .filter(|p| p.year.is_none())
+        .map(|p| p.key.clone())
+        .collect();
+    let missing_authors: Vec<String> = papers
+        .iter()
+        .filter(|p| p.authors.is_empty())
+        .map(|p| p.key.clone())
+        .collect();
+    let missing_title: Vec<String> = papers
+        .iter()
+        .filter(|p| p.title.is_none())
+        .map(|p| p.key.clone())
+        .collect();
+
+    let mut decisions: Vec<String> = Vec::new();
+    for g in &duplicate_groups {
+        decisions.push(format!(
+            "duplicate papers {} ({}) — keep which record?",
+            g.keys.join(", "),
+            g.reason
+        ));
+    }
+    if !missing_abstract.is_empty() {
+        decisions.push(format!(
+            "{} paper(s) missing abstract: {} — fetch, exclude, or analyze without?",
+            missing_abstract.len(),
+            missing_abstract.join(", ")
+        ));
+    }
+    if !missing_year.is_empty() {
+        decisions.push(format!(
+            "{} paper(s) missing year: {}",
+            missing_year.len(),
+            missing_year.join(", ")
+        ));
+    }
+    if !missing_authors.is_empty() {
+        decisions.push(format!(
+            "{} paper(s) missing authors: {}",
+            missing_authors.len(),
+            missing_authors.join(", ")
+        ));
+    }
+    if withheld_count > 0 {
+        decisions.push(format!(
+            "{withheld_count} record(s) consent-withheld and excluded from this view"
+        ));
+    }
+    for key in &deleted {
+        decisions.push(format!("deleted/tombstoned paper {key} — excluded, stated here"));
+    }
+    for u in &unreadable {
+        decisions.push(format!("unreadable corpus content: {u}"));
+    }
+
+    // Interpret.
+    let mut by_year_map: Vec<(u32, Vec<String>)> = Vec::new();
+    let mut by_venue_map: Vec<(String, Vec<String>)> = Vec::new();
+    for p in &papers {
+        if let Some(y) = p.year {
+            match by_year_map.iter_mut().find(|(existing, _)| *existing == y) {
+                Some((_, ks)) => ks.push(p.key.clone()),
+                None => by_year_map.push((y, vec![p.key.clone()])),
+            }
+        }
+        if let Some(v) = &p.venue {
+            match by_venue_map.iter_mut().find(|(existing, _)| existing == v) {
+                Some((_, ks)) => ks.push(p.key.clone()),
+                None => by_venue_map.push((v.clone(), vec![p.key.clone()])),
+            }
+        }
+    }
+    by_year_map.sort_by_key(|(y, _)| *y);
+    let by_year: Vec<(u32, usize, Vec<String>)> = by_year_map
+        .into_iter()
+        .map(|(y, ks)| (y, ks.len(), ks))
+        .collect();
+    by_venue_map.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let by_venue: Vec<(String, usize, Vec<String>)> = by_venue_map
+        .into_iter()
+        .map(|(v, ks)| (v, ks.len(), ks))
+        .collect();
+    let abstract_coverage = (
+        papers.iter().filter(|p| p.has_abstract).count(),
+        papers.len(),
+    );
+    // Duplicate copies after the first occurrence are not ready
+    // until the researcher decides; the first stays eligible.
+    let mut duplicate_copies: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for g in &duplicate_groups {
+        for key in g.keys.iter().skip(1) {
+            duplicate_copies.insert(key.clone());
+        }
+    }
+    let ready_for_analysis: Vec<String> = papers
+        .iter()
+        .filter(|p| {
+            p.title.is_some()
+                && p.year.is_some()
+                && !p.authors.is_empty()
+                && p.has_abstract
+                && !duplicate_copies.contains(&p.key)
+        })
+        .map(|p| p.key.clone())
+        .collect();
+
+    CorpusReport {
+        path: path.to_string(),
+        name,
+        record: CorpusRecordStage {
+            paper_count: papers.len(),
+            corpus_tiles,
+            document_tiles,
+            withheld_count,
+            deleted_count: deleted.len(),
+            papers,
+        },
+        clean: CorpusCleanStage {
+            duplicate_groups,
+            missing_abstract,
+            missing_year,
+            missing_authors,
+            missing_title,
+            withheld_count,
+            unreadable,
+            decisions,
+        },
+        interpret: CorpusInterpretStage {
+            by_year,
+            by_venue,
+            abstract_coverage,
+            ready_for_analysis,
+            ready_definition: "title, year, authors, and abstract present; duplicate copies after the first occurrence excluded until the researcher decides",
+        },
+        warnings,
+        errors: Vec::new(),
+    }
+}
+
+/// Corpus report from a record source: Tile 12 and Tile 23 contents,
+/// unlimited (the corpus view counts everything it can read; source
+/// truncation is warned, never silent).
+pub fn corpus_report_with_source(
+    path: &str,
+    bytes: &[u8],
+    source: &dyn TileRecordSource,
+) -> CorpusReport {
+    let mut tiles: Vec<RecordsTile> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for type_id in [12, 23] {
+        match source.tile_contents(bytes, TileSelector::Type(type_id), usize::MAX / 2) {
+            Ok(mut found) => tiles.append(&mut found),
+            Err(e) => errors.push(e),
+        }
+    }
+    let mut report = build_corpus_report(path, &tiles);
+    report.errors = errors;
+    if report.record.paper_count == 0 && report.errors.is_empty() {
+        report
+            .warnings
+            .push("no corpus papers found (no Tile 12 records or document-store papers)".into());
+    }
+    report
+}
+
+impl CorpusReport {
+    /// Plain-text three-stage panel (Orange widget shape): the same
+    /// model the GPUI window renders.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Corpus — {}\n", self.name));
+        out.push_str(&format!(
+            "  [Record] {} paper(s) from {} corpus tile(s), {} document tile(s); {} withheld, {} deleted\n",
+            self.record.paper_count,
+            self.record.corpus_tiles,
+            self.record.document_tiles,
+            self.record.withheld_count,
+            self.record.deleted_count,
+        ));
+        for p in &self.record.papers {
+            out.push_str(&format!(
+                "    {} — {} ({}) seal={} via {}\n",
+                p.key,
+                p.title.as_deref().unwrap_or("(no title)"),
+                p.year.map(|y| y.to_string()).unwrap_or_else(|| "?".into()),
+                p.seal_state,
+                p.source,
+            ));
+        }
+        out.push_str(&format!(
+            "  [Clean] {} duplicate group(s), {} missing abstract, {} missing year, {} missing authors\n",
+            self.clean.duplicate_groups.len(),
+            self.clean.missing_abstract.len(),
+            self.clean.missing_year.len(),
+            self.clean.missing_authors.len(),
+        ));
+        for d in &self.clean.decisions {
+            out.push_str(&format!("    decision: {d}\n"));
+        }
+        let (with_abstract, total) = self.interpret.abstract_coverage;
+        out.push_str(&format!(
+            "  [Interpret] abstract coverage {with_abstract}/{total}; ready for analysis {}/{}: {}\n",
+            self.interpret.ready_for_analysis.len(),
+            total,
+            self.interpret.ready_for_analysis.join(", "),
+        ));
+        for (year, count, keys) in &self.interpret.by_year {
+            out.push_str(&format!("    {year}: {count} — {}\n", keys.join(", ")));
+        }
+        for (venue, count, keys) in &self.interpret.by_venue {
+            out.push_str(&format!("    {venue}: {count} — {}\n", keys.join(", ")));
+        }
+        out
+    }
+
+    /// Stable JSON rendering (hand-rolled: zero new dependencies).
+    pub fn to_json(&self) -> String {
+        let opt_str = |v: &Option<String>| match v {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_string(),
+        };
+        let list = |items: &[String]| -> String {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema\": \"{CORPUS_SCHEMA}\",\n"));
+        out.push_str(&format!("  \"schema_version\": {CORPUS_SCHEMA_VERSION},\n"));
+        out.push_str(&format!("  \"path\": \"{}\",\n", json_escape(&self.path)));
+        out.push_str(&format!("  \"name\": \"{}\",\n", json_escape(&self.name)));
+        // Record
+        out.push_str("  \"record\": {\n");
+        out.push_str(&format!("    \"paper_count\": {},\n", self.record.paper_count));
+        out.push_str(&format!("    \"corpus_tiles\": {},\n", self.record.corpus_tiles));
+        out.push_str(&format!(
+            "    \"document_tiles\": {},\n",
+            self.record.document_tiles
+        ));
+        out.push_str(&format!(
+            "    \"withheld_count\": {},\n",
+            self.record.withheld_count
+        ));
+        out.push_str(&format!(
+            "    \"deleted_count\": {},\n",
+            self.record.deleted_count
+        ));
+        out.push_str("    \"papers\": [");
+        if self.record.papers.is_empty() {
+            out.push_str("]\n");
+        } else {
+            out.push('\n');
+            for (i, p) in self.record.papers.iter().enumerate() {
+                out.push_str(&format!(
+                    "      {{\"key\": \"{}\", \"title\": {}, \"doi\": {}, \"authors\": {}, \"year\": {}, \"venue\": {}, \"has_abstract\": {}, \"source\": \"{}\", \"tile_index\": {}, \"record_index\": {}, \"seal_state\": \"{}\"}}{}\n",
+                    json_escape(&p.key),
+                    opt_str(&p.title),
+                    opt_str(&p.doi),
+                    list(&p.authors),
+                    p.year.map(|y| y.to_string()).unwrap_or_else(|| "null".into()),
+                    opt_str(&p.venue),
+                    p.has_abstract,
+                    p.source,
+                    p.tile_index,
+                    p.record_index,
+                    p.seal_state,
+                    if i + 1 < self.record.papers.len() { "," } else { "" },
+                ));
+            }
+            out.push_str("    ]\n");
+        }
+        out.push_str("  },\n");
+        // Clean
+        out.push_str("  \"clean\": {\n");
+        out.push_str("    \"duplicate_groups\": [");
+        if self.clean.duplicate_groups.is_empty() {
+            out.push_str("],\n");
+        } else {
+            out.push('\n');
+            for (i, g) in self.clean.duplicate_groups.iter().enumerate() {
+                out.push_str(&format!(
+                    "      {{\"reason\": \"{}\", \"keys\": {}}}{}\n",
+                    json_escape(&g.reason),
+                    list(&g.keys),
+                    if i + 1 < self.clean.duplicate_groups.len() {
+                        ","
+                    } else {
+                        ""
+                    },
+                ));
+            }
+            out.push_str("    ],\n");
+        }
+        out.push_str(&format!(
+            "    \"missing_abstract\": {},\n",
+            list(&self.clean.missing_abstract)
+        ));
+        out.push_str(&format!(
+            "    \"missing_year\": {},\n",
+            list(&self.clean.missing_year)
+        ));
+        out.push_str(&format!(
+            "    \"missing_authors\": {},\n",
+            list(&self.clean.missing_authors)
+        ));
+        out.push_str(&format!(
+            "    \"missing_title\": {},\n",
+            list(&self.clean.missing_title)
+        ));
+        out.push_str(&format!(
+            "    \"withheld_count\": {},\n",
+            self.clean.withheld_count
+        ));
+        out.push_str(&format!(
+            "    \"unreadable\": {},\n",
+            list(&self.clean.unreadable)
+        ));
+        out.push_str(&format!(
+            "    \"decisions\": {}\n",
+            list(&self.clean.decisions)
+        ));
+        out.push_str("  },\n");
+        // Interpret
+        let (with_abstract, total) = self.interpret.abstract_coverage;
+        out.push_str("  \"interpret\": {\n");
+        out.push_str("    \"by_year\": [");
+        if self.interpret.by_year.is_empty() {
+            out.push_str("],\n");
+        } else {
+            out.push('\n');
+            for (i, (year, count, keys)) in self.interpret.by_year.iter().enumerate() {
+                out.push_str(&format!(
+                    "      {{\"year\": {}, \"count\": {}, \"keys\": {}}}{}\n",
+                    year,
+                    count,
+                    list(keys),
+                    if i + 1 < self.interpret.by_year.len() {
+                        ","
+                    } else {
+                        ""
+                    },
+                ));
+            }
+            out.push_str("    ],\n");
+        }
+        out.push_str("    \"by_venue\": [");
+        if self.interpret.by_venue.is_empty() {
+            out.push_str("],\n");
+        } else {
+            out.push('\n');
+            for (i, (venue, count, keys)) in self.interpret.by_venue.iter().enumerate() {
+                out.push_str(&format!(
+                    "      {{\"venue\": \"{}\", \"count\": {}, \"keys\": {}}}{}\n",
+                    json_escape(venue),
+                    count,
+                    list(keys),
+                    if i + 1 < self.interpret.by_venue.len() {
+                        ","
+                    } else {
+                        ""
+                    },
+                ));
+            }
+            out.push_str("    ],\n");
+        }
+        out.push_str(&format!(
+            "    \"abstract_coverage\": {{\"with_abstract\": {}, \"total\": {}}},\n",
+            with_abstract, total
+        ));
+        out.push_str(&format!(
+            "    \"ready_for_analysis\": {},\n",
+            list(&self.interpret.ready_for_analysis)
+        ));
+        out.push_str(&format!(
+            "    \"ready_count\": {},\n",
+            self.interpret.ready_for_analysis.len()
+        ));
+        out.push_str(&format!(
+            "    \"ready_definition\": \"{}\"\n",
+            json_escape(self.interpret.ready_definition)
+        ));
+        out.push_str("  },\n");
         out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
         out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
         out.push_str("}\n");

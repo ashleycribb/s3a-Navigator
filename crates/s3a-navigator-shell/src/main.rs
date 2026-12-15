@@ -8,9 +8,9 @@
 use std::process::ExitCode;
 
 use s3a_navigator_shell::{
-    extract_report_with_source, manifest_with_source, parse_cli_args, records_report_with_source,
-    vault_view_with_source, CliArgs, PackTileDescriptorSource, PackTileExtractSource,
-    PackTileRecordSource, VaultView,
+    corpus_report_with_source, extract_report_with_source, manifest_with_source, parse_cli_args,
+    records_report_with_source, vault_view_with_source, CliArgs, PackTileDescriptorSource,
+    PackTileExtractSource, PackTileRecordSource, VaultView,
 };
 
 fn cli() -> Result<CliArgs, String> {
@@ -22,6 +22,21 @@ fn cli() -> Result<CliArgs, String> {
 /// the JSON, not a silent pass.
 fn run_json(args: &CliArgs) -> ExitCode {
     match std::fs::read(&args.path) {
+        Ok(bytes) if args.corpus => {
+            // Researcher corpus front-end: record -> clean ->
+            // interpret stages as JSON (Orange widget shape).
+            let report = corpus_report_with_source(
+                &args.path.display().to_string(),
+                &bytes,
+                &PackTileRecordSource,
+            );
+            print!("{}", report.to_json());
+            if report.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Ok(bytes) if args.records => {
             // Agent records mode: decoded tile contents with seal
             // state attached; errors (missing tile, non-archive)
@@ -112,6 +127,22 @@ fn run_extract(args: &CliArgs) -> ExitCode {
     }
 }
 
+/// Corpus three-stage panel text when the archive holds papers;
+/// `None` when it does not (panel absent, never empty theater).
+fn load_corpus_panel(args: &CliArgs) -> Option<String> {
+    let bytes = std::fs::read(&args.path).ok()?;
+    let report = corpus_report_with_source(
+        &args.path.display().to_string(),
+        &bytes,
+        &PackTileRecordSource,
+    );
+    if report.record.paper_count == 0 {
+        None
+    } else {
+        Some(report.render_text())
+    }
+}
+
 fn load_view(args: &CliArgs) -> Result<VaultView, String> {
     let path = &args.path;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -141,6 +172,9 @@ fn main() -> ExitCode {
     match load_view(&args) {
         Ok(view) => {
             print!("{}", view.render_text());
+            if let Some(panel) = load_corpus_panel(&args) {
+                print!("{panel}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -164,9 +198,9 @@ mod gui {
     }
 
     impl NavigatorView {
-        pub fn new(view: VaultView) -> Self {
+        pub fn new(view: VaultView, corpus_panel: Option<String>) -> Self {
             let title = view.summary().into();
-            let lines = view
+            let mut lines: Vec<SharedString> = view
                 .rows
                 .iter()
                 .map(|r| {
@@ -184,6 +218,11 @@ mod gui {
                     .into()
                 })
                 .collect();
+            // Researcher corpus panel: record -> clean -> interpret
+            // stages under the tile list, same model as --corpus.
+            if let Some(panel) = corpus_panel {
+                lines.extend(panel.lines().map(|l| l.to_string().into()));
+            }
             Self { title, lines }
         }
     }
@@ -207,7 +246,7 @@ mod gui {
         }
     }
 
-    pub fn run(view: VaultView) {
+    pub fn run(view: VaultView, corpus_panel: Option<String>) {
         gpui_platform::application().run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(900.), px(600.)), cx);
             cx.open_window(
@@ -215,7 +254,7 @@ mod gui {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| NavigatorView::new(view)),
+                |_, cx| cx.new(|_| NavigatorView::new(view, corpus_panel)),
             )
             .detach_and_log_err(cx);
             cx.activate(true);
@@ -240,7 +279,7 @@ fn main() -> ExitCode {
     }
     match load_view(&args) {
         Ok(view) => {
-            gui::run(view);
+            gui::run(view, load_corpus_panel(&args));
             ExitCode::SUCCESS
         }
         Err(e) => {
