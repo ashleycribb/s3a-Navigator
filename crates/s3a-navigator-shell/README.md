@@ -80,9 +80,9 @@ verified verdict renders sealed/unsealed/failed; `NotChecked` stays
 `unverified`. Manifests now carry `descriptor_source`
 (`"engine"` or `"slot-enumeration"`, additive in schema v1).
 
-Blocker: `s3a-pack-kite` builds floor descriptors internally
-(`Handle::floors()` and `Floor` are `pub(crate)`) and exposes no
-public listing; `s3a-engine`/`s3a-core` are external git
-dependencies. Until the pack exposes a public descriptor listing,
-no in-tree source feeds the adapter and real files still report
-slot-enumeration with honest nulls.
+Wired Dec 15, 2026: `s3a-pack-kite` exposes
+`tile_descriptors_for_bytes` (valid floors + seal verdict from the
+verification derivation), and the shell's `PackTileDescriptorSource`
+feeds the adapter in both `--json` and GUI/text modes. Pack failure
+falls back to slot enumeration with an "engine descriptors
+unavailable" warning. New dependency named: `s3a-pack-kite` (path).

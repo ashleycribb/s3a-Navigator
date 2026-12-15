@@ -468,12 +468,9 @@ impl EngineSeal {
 /// verification verdict). The shell consumes descriptors through this
 /// boundary; it does not parse tile headers or verify seals itself.
 ///
-/// Blocker (Dec 15, 2026): `s3a-pack-kite` builds these floors
-/// internally (`Handle::floors()` is `pub(crate)`, `Floor` is
-/// `pub(crate)`) and exposes no public descriptor listing; the engine
-/// (`s3a-engine`/`s3a-core`) is an external git dependency. Until the
-/// pack exposes a public listing, no in-tree source feeds this
-/// boundary and manifests stay slot-enumeration with honest nulls.
+/// Wired Dec 15, 2026: `s3a-pack-kite` exposes
+/// `tile_descriptors_for_bytes`; `PackTileDescriptorSource` adapts it
+/// to this boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineTile {
     pub index: u32,
@@ -566,4 +563,66 @@ pub fn vault_view_with_descriptors(
         })
         .collect();
     Ok(build_vault_view(name, tiles, base.torn_tail))
+}
+
+/// Pack-backed descriptor source: `s3a-pack-kite`'s public
+/// tile-descriptor listing (floors + verification verdict). No
+/// pinned signer keys: seal verdicts are the pack derivation's,
+/// exactly as reported.
+pub struct PackTileDescriptorSource;
+
+impl TileDescriptorSource for PackTileDescriptorSource {
+    fn descriptors(&self, bytes: &[u8]) -> Result<Vec<EngineTile>, String> {
+        let descriptors = s3a_pack_kite::tile_descriptors_for_bytes(bytes, &[])
+            .map_err(|e| format!("{}: {}", e.code(), e.message()))?;
+        Ok(descriptors
+            .into_iter()
+            .map(|d| EngineTile {
+                index: d.index,
+                type_id: d.type_id,
+                record_count: Some(d.record_count),
+                size_bytes: Some(d.size_bytes as u64),
+                seal: match d.seal {
+                    s3a_pack_kite::TileSealVerdict::Sealed => EngineSeal::VerifiedSealed,
+                    s3a_pack_kite::TileSealVerdict::Unsealed => EngineSeal::VerifiedUnsealed,
+                    s3a_pack_kite::TileSealVerdict::SealFailed => {
+                        EngineSeal::VerificationFailed
+                    }
+                    s3a_pack_kite::TileSealVerdict::NotChecked => EngineSeal::NotChecked,
+                },
+            })
+            .collect())
+    }
+}
+
+/// Manifest with descriptors from a source. Source failure falls
+/// back to slot enumeration with a warning — honest nulls, never a
+/// crash and never invented types/seals.
+pub fn manifest_with_source(
+    path: &str,
+    bytes: &[u8],
+    source: &dyn TileDescriptorSource,
+) -> Manifest {
+    match source.descriptors(bytes) {
+        Ok(descriptors) => manifest_with_descriptors(path, bytes, &descriptors),
+        Err(e) => {
+            let mut manifest = manifest_for_bytes(path, bytes);
+            manifest
+                .warnings
+                .push(format!("engine descriptors unavailable: {e}"));
+            manifest
+        }
+    }
+}
+
+/// Vault view with descriptors from a source; same fallback rules.
+pub fn vault_view_with_source(
+    name: &str,
+    bytes: &[u8],
+    source: &dyn TileDescriptorSource,
+) -> Result<VaultView, ShellError> {
+    match source.descriptors(bytes) {
+        Ok(descriptors) => vault_view_with_descriptors(name, bytes, &descriptors),
+        Err(_) => inspect_s3a_bytes(name, bytes),
+    }
 }

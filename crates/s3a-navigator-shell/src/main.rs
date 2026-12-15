@@ -7,7 +7,10 @@
 
 use std::process::ExitCode;
 
-use s3a_navigator_shell::{inspect_s3a_bytes, manifest_for_bytes, parse_cli_args, CliArgs, VaultView};
+use s3a_navigator_shell::{
+    manifest_with_source, parse_cli_args, vault_view_with_source, CliArgs,
+    PackTileDescriptorSource, VaultView,
+};
 
 fn cli() -> Result<CliArgs, String> {
     parse_cli_args(std::env::args().skip(1))
@@ -19,7 +22,11 @@ fn cli() -> Result<CliArgs, String> {
 fn run_json(args: &CliArgs) -> ExitCode {
     match std::fs::read(&args.path) {
         Ok(bytes) => {
-            let manifest = manifest_for_bytes(&args.path.display().to_string(), &bytes);
+            let manifest = manifest_with_source(
+                &args.path.display().to_string(),
+                &bytes,
+                &PackTileDescriptorSource,
+            );
             print!("{}", manifest.to_json());
             if manifest.header_valid {
                 ExitCode::SUCCESS
@@ -41,7 +48,8 @@ fn load_view(args: &CliArgs) -> Result<VaultView, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    inspect_s3a_bytes(&name, &bytes).map_err(|e| e.to_string())
+    vault_view_with_source(&name, &bytes, &PackTileDescriptorSource)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(feature = "gpui-shell"))]
