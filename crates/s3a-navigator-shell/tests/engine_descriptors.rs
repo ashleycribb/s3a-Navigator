@@ -132,3 +132,36 @@ fn no_descriptors_keeps_honest_nulls_and_slot_source() {
     assert_eq!(manifest.tiles[0].first_cut, None);
     assert_eq!(manifest.tiles[0].seal_state, "unverified");
 }
+
+#[test]
+fn packed_flag_manifest_lists_all_engine_tiles() {
+    // FLAG_PACKED_SLOTS (0x0040): tiles back-to-back at slab size
+    // classes, so tile count exceeds 128 KiB stride slots. Engine
+    // descriptors are the authority; none may be dropped as
+    // out-of-range, and the seal trailer is not a torn tail.
+    let mut bytes = vec![0u8; 512 + 4096 + 4096];
+    bytes[..4].copy_from_slice(b"S3A1");
+    bytes[6] = 0x40; // flags u16 LE at offset 6
+    let descriptors = vec![
+        EngineTile {
+            index: 0,
+            type_id: 78,
+            record_count: Some(0),
+            size_bytes: Some(4096),
+            seal: EngineSeal::NotChecked,
+        },
+        EngineTile {
+            index: 1,
+            type_id: 23,
+            record_count: Some(1),
+            size_bytes: Some(4096),
+            seal: EngineSeal::NotChecked,
+        },
+    ];
+    let manifest = manifest_with_descriptors("video-sealed.s3a", &bytes, &descriptors);
+    assert_eq!(manifest.descriptor_source, "engine");
+    assert_eq!(manifest.tiles.len(), 2, "{:?}", manifest.warnings);
+    assert_eq!(manifest.tiles[1].kind, Some("Document store"));
+    assert_eq!(manifest.tiles[1].size_bytes, 4096);
+    assert!(!manifest.torn_tail, "{:?}", manifest.warnings);
+}
