@@ -1,1 +1,121 @@
-fn main() {}
+//! S3A Navigator desktop shell binary (step 12, GPUI shell first).
+//!
+//! Opens one `.s3a` file (file-association entry point) and renders
+//! the vault/tile list with seal state. Read-only: no sealing, no
+//! editing, no ranking, no network. Without the `gpui-shell` feature
+//! it prints the same view model as text for headless verification.
+
+use std::process::ExitCode;
+
+use s3a_navigator_shell::{inspect_s3a_bytes, parse_args, VaultView};
+
+fn load_view() -> Result<VaultView, String> {
+    let path = parse_args(std::env::args().skip(1))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    inspect_s3a_bytes(&name, &bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "gpui-shell"))]
+fn main() -> ExitCode {
+    match load_view() {
+        Ok(view) => {
+            print!("{}", view.render_text());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("s3a-navigator: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "gpui-shell")]
+mod gui {
+    use gpui::{
+        div, prelude::*, px, rgb, size, App, Bounds, Context, SharedString, Window, WindowBounds,
+        WindowOptions,
+    };
+    use s3a_navigator_shell::VaultView;
+
+    pub struct NavigatorView {
+        title: SharedString,
+        lines: Vec<SharedString>,
+    }
+
+    impl NavigatorView {
+        pub fn new(view: VaultView) -> Self {
+            let title = view.summary().into();
+            let lines = view
+                .rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "[{}] {}  type={}  records={}  bytes={}  seal={}",
+                        r.index,
+                        r.kind_label,
+                        r.type_id.map(|t| t.to_string()).unwrap_or_else(|| "?".into()),
+                        r.record_count
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        r.size_bytes,
+                        r.seal_label,
+                    )
+                    .into()
+                })
+                .collect();
+            Self { title, lines }
+        }
+    }
+
+    impl Render for NavigatorView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .size_full()
+                .bg(rgb(0x1e1e2e))
+                .text_color(rgb(0xe6e6e6))
+                .p_4()
+                .child(div().text_xl().child(self.title.clone()))
+                .children(
+                    self.lines
+                        .iter()
+                        .map(|line| div().text_sm().child(line.clone())),
+                )
+        }
+    }
+
+    pub fn run(view: VaultView) {
+        gpui_platform::application().run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(900.), px(600.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| NavigatorView::new(view)),
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+    }
+}
+
+#[cfg(feature = "gpui-shell")]
+fn main() -> ExitCode {
+    match load_view() {
+        Ok(view) => {
+            gui::run(view);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("s3a-navigator: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
