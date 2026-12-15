@@ -176,3 +176,29 @@ definition stated). Every count is traceable to record keys. The
 headless text view and GPUI window render the same three stages as a
 corpus panel under the tile list when the archive holds papers.
 Read-only; corpus mode implies JSON and bypasses the GPUI window.
+
+## Litmus judgments in Interpret (Tile 20, Dec 15, 2026 iteration)
+
+Ashley approved the design in
+`litmus-judgments-where-they-live-dec15.md`: Litmus judgments live
+as Tile 20 verified-claim records. Existing Tile 20 layout-v1
+payloads are `ScholarNoteClaimRecord` and still decode as
+`note_claim`. Judgments are a JSON-lines payload under layout v1
+(the pinned scholar descriptor's current layout version is 1, so
+no layout v2 exists upstream yet), identified by a magic first
+line `{"s3a_tile20_judgments":1}`, then one JSON object per
+judgment: `paper_identity`, `question_id`,
+`question_set_version`, `answer`, `probability`, `judge_model`,
+`judge_model_version`, `judged_at_sec`, `input_rung`
+(metadata|abstract|full_text), `input_tokens`, `output_tokens`,
+`seal_state` (suggestion|sealed). Suggestion-grade until the human
+gate seals; the reader never upgrades a suggestion. Re-judging
+appends records, never overwrites. `--records --type 20` reads
+them; `--corpus` Interpret joins them to papers by identity (key
+or normalized DOI): per-question counts with the corpus as
+denominator, sealed vs suggestion labeled, chosen judgment is the
+latest sealed per paper+question (latest suggestion where none is
+sealed), papers without judgments and unmatched identities counted
+honestly, measured token totals over all judgment records read.
+Navigator stays read-only — sealing judgments from the Litmus
+registry into Tile 20 is a later gated writer step.

@@ -59,6 +59,7 @@ pub fn tile_kind_label(type_id: Option<u32>) -> &'static str {
         Some(11) => "AI trace",
         Some(12) => "Corpus",
         Some(18) => "Agent registry",
+        Some(20) => "Verified claims",
         Some(23) => "Document store",
         Some(78) => "Manifest",
         Some(_) => "Tile",
@@ -1441,6 +1442,45 @@ pub struct CorpusInterpretStage {
     /// travels with the number.
     pub ready_for_analysis: Vec<String>,
     pub ready_definition: &'static str,
+    /// Litmus judgments (Tile 20) joined to papers (Ashley,
+    /// Dec 15, 2026 design, approved same day).
+    pub judgments: JudgmentSummary,
+}
+
+/// Per-question Litmus judgment counts over the corpus.
+/// Denominator is every corpus paper; judged/sealed/suggestion
+/// count papers by their chosen judgment (latest sealed, else
+/// latest suggestion); answers count chosen judgments only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionJudgments {
+    pub question_id: String,
+    pub question_set_versions: Vec<String>,
+    pub denominator: usize,
+    pub judged_papers: usize,
+    pub sealed: usize,
+    pub suggestion: usize,
+    /// (answer, paper count, keys), count descending then answer.
+    pub answers: Vec<(String, usize, Vec<String>)>,
+}
+
+/// Tile 20 Litmus judgments in Interpret. Suggestion-grade until
+/// the human gate seals; shown labeled, never upgraded. Re-judging
+/// appends; the chosen judgment per paper+question is the latest
+/// sealed, or the latest suggestion where none is sealed. Token
+/// totals are measured cost over all judgment records read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JudgmentSummary {
+    pub total_records: usize,
+    pub sealed_records: usize,
+    pub suggestion_records: usize,
+    pub papers_with_judgments: Vec<String>,
+    pub papers_without_judgments: Vec<String>,
+    /// Judgment identities matching no corpus paper: counted and
+    /// named, never joined by guessing.
+    pub unmatched_identities: Vec<String>,
+    pub input_tokens_total: u64,
+    pub output_tokens_total: u64,
+    pub per_question: Vec<QuestionJudgments>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1602,11 +1642,51 @@ pub fn build_corpus_report(path: &str, tiles: &[RecordsTile]) -> CorpusReport {
     let mut deleted: Vec<String> = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    // (identity, question, version, answer, judged_at, seal, in, out, order)
+    let mut judgment_records: Vec<(String, String, String, String, u64, String, u64, u64, (u32, u32))> =
+        Vec::new();
 
     for tile in tiles {
         match tile.type_id {
             Some(12) => corpus_tiles += 1,
             Some(23) => document_tiles += 1,
+            Some(20) => {
+                if let Some(why) = &tile.unreadable {
+                    unreadable.push(format!("tile {} (type 20): {why}", tile.index));
+                }
+                for rec in &tile.records {
+                    if rec.kind != "litmus_judgment" {
+                        continue;
+                    }
+                    let answer = match field(rec, "answer") {
+                        Some(RecordFieldValue::Text(a)) => a.clone(),
+                        Some(RecordFieldValue::Bool(b)) => b.to_string(),
+                        Some(RecordFieldValue::U64(n)) => n.to_string(),
+                        Some(RecordFieldValue::I64(n)) => n.to_string(),
+                        Some(RecordFieldValue::F64(n)) => n.to_string(),
+                        _ => continue,
+                    };
+                    let (Some(identity), Some(question), Some(seal)) = (
+                        field_text(rec, "paper_identity"),
+                        field_text(rec, "question_id"),
+                        field_text(rec, "seal_state"),
+                    ) else {
+                        continue;
+                    };
+                    judgment_records.push((
+                        identity,
+                        question,
+                        field_text(rec, "question_set_version").unwrap_or_default(),
+                        answer,
+                        field_u64(rec, "judged_at_sec").unwrap_or(0),
+                        seal,
+                        field_u64(rec, "input_tokens").unwrap_or(0),
+                        field_u64(rec, "output_tokens").unwrap_or(0),
+                        (tile.index, rec.record_index),
+                    ));
+                }
+                continue;
+            }
             _ => continue,
         }
         withheld_count += tile.withheld_count;
@@ -1878,6 +1958,122 @@ pub fn build_corpus_report(path: &str, tiles: &[RecordsTile]) -> CorpusReport {
         .map(|p| p.key.clone())
         .collect();
 
+    // Interpret: Litmus judgments joined by paper identity (key,
+    // normalized DOI, or paper:<id> key as stored).
+    let judgments = {
+        let identity_of = |p: &CorpusPaper| -> Vec<String> {
+            let mut ids = vec![p.key.clone()];
+            if let Some(doi) = &p.doi {
+                ids.push(normalize_doi(doi));
+            }
+            ids
+        };
+        let match_paper = |identity: &str| -> Option<usize> {
+            let norm = normalize_doi(identity);
+            papers.iter().position(|p| {
+                identity_of(p)
+                    .iter()
+                    .any(|id| id == identity || normalize_doi(id) == norm)
+            })
+        };
+        let mut summary = JudgmentSummary {
+            total_records: judgment_records.len(),
+            sealed_records: judgment_records.iter().filter(|j| j.5 == "sealed").count(),
+            suggestion_records: judgment_records
+                .iter()
+                .filter(|j| j.5 == "suggestion")
+                .count(),
+            input_tokens_total: judgment_records.iter().map(|j| j.6).sum(),
+            output_tokens_total: judgment_records.iter().map(|j| j.7).sum(),
+            ..Default::default()
+        };
+        // Chosen per (paper, question): latest sealed, else latest
+        // suggestion; latest by judged_at then record order.
+        let mut chosen: Vec<(usize, String, String, String, String)> = Vec::new();
+        let mut unmatched: Vec<String> = Vec::new();
+        let mut questions: Vec<String> = Vec::new();
+        let mut versions: Vec<(String, Vec<String>)> = Vec::new();
+        for j in &judgment_records {
+            if !questions.contains(&j.1) {
+                questions.push(j.1.clone());
+            }
+            match versions.iter_mut().find(|(q, _)| *q == j.1) {
+                Some((_, vs)) => {
+                    if !vs.contains(&j.2) {
+                        vs.push(j.2.clone());
+                    }
+                }
+                None => versions.push((j.1.clone(), vec![j.2.clone()])),
+            }
+            if match_paper(&j.0).is_none() && !unmatched.contains(&j.0) {
+                unmatched.push(j.0.clone());
+            }
+        }
+        for (pi, paper) in papers.iter().enumerate() {
+            for q in &questions {
+                let mine: Vec<_> = judgment_records
+                    .iter()
+                    .filter(|j| &j.1 == q && match_paper(&j.0) == Some(pi))
+                    .collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                let pick = mine
+                    .iter()
+                    .filter(|j| j.5 == "sealed")
+                    .max_by_key(|j| (j.4, j.8))
+                    .or_else(|| mine.iter().max_by_key(|j| (j.4, j.8)))
+                    .unwrap();
+                chosen.push((pi, q.clone(), pick.3.clone(), pick.5.clone(), paper.key.clone()));
+            }
+        }
+        let with: Vec<String> = papers
+            .iter()
+            .enumerate()
+            .filter(|(pi, _)| chosen.iter().any(|c| c.0 == *pi))
+            .map(|(_, p)| p.key.clone())
+            .collect();
+        summary.papers_without_judgments = papers
+            .iter()
+            .filter(|p| !with.contains(&p.key))
+            .map(|p| p.key.clone())
+            .collect();
+        summary.papers_with_judgments = with;
+        summary.unmatched_identities = unmatched;
+        questions.sort();
+        summary.per_question = questions
+            .iter()
+            .map(|q| {
+                let mine: Vec<_> = chosen.iter().filter(|c| &c.1 == q).collect();
+                let mut answers: Vec<(String, Vec<String>)> = Vec::new();
+                for c in &mine {
+                    match answers.iter_mut().find(|(a, _)| a == &c.2) {
+                        Some((_, ks)) => ks.push(c.4.clone()),
+                        None => answers.push((c.2.clone(), vec![c.4.clone()])),
+                    }
+                }
+                answers.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+                QuestionJudgments {
+                    question_id: q.clone(),
+                    question_set_versions: versions
+                        .iter()
+                        .find(|(vq, _)| vq == q)
+                        .map(|(_, vs)| vs.clone())
+                        .unwrap_or_default(),
+                    denominator: papers.len(),
+                    judged_papers: mine.len(),
+                    sealed: mine.iter().filter(|c| c.3 == "sealed").count(),
+                    suggestion: mine.iter().filter(|c| c.3 == "suggestion").count(),
+                    answers: answers
+                        .into_iter()
+                        .map(|(a, ks)| (a, ks.len(), ks))
+                        .collect(),
+                }
+            })
+            .collect();
+        summary
+    };
+
     CorpusReport {
         path: path.to_string(),
         name,
@@ -1905,13 +2101,14 @@ pub fn build_corpus_report(path: &str, tiles: &[RecordsTile]) -> CorpusReport {
             abstract_coverage,
             ready_for_analysis,
             ready_definition: "title, year, authors, and abstract present; duplicate copies after the first occurrence excluded until the researcher decides",
+            judgments,
         },
         warnings,
         errors: Vec::new(),
     }
 }
 
-/// Corpus report from a record source: Tile 12 and Tile 23 contents,
+/// Corpus report from a record source: Tile 12, 23, and 20 contents,
 /// unlimited (the corpus view counts everything it can read; source
 /// truncation is warned, never silent).
 pub fn corpus_report_with_source(
@@ -1921,7 +2118,7 @@ pub fn corpus_report_with_source(
 ) -> CorpusReport {
     let mut tiles: Vec<RecordsTile> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    for type_id in [12, 23] {
+    for type_id in [12, 23, 20] {
         match source.tile_contents(bytes, TileSelector::Type(type_id), usize::MAX / 2) {
             Ok(mut found) => tiles.append(&mut found),
             Err(e) => errors.push(e),
@@ -1983,6 +2180,35 @@ impl CorpusReport {
         }
         for (venue, count, keys) in &self.interpret.by_venue {
             out.push_str(&format!("    {venue}: {count} — {}\n", keys.join(", ")));
+        }
+        let j = &self.interpret.judgments;
+        out.push_str(&format!(
+            "    judgments: {} record(s) ({} sealed, {} suggestion); papers with {}/{}, without: {}; unmatched: {}; tokens in={} out={} (measured, all judgment records)\n",
+            j.total_records,
+            j.sealed_records,
+            j.suggestion_records,
+            j.papers_with_judgments.len(),
+            total,
+            if j.papers_without_judgments.is_empty() { "none".into() } else { j.papers_without_judgments.join(", ") },
+            if j.unmatched_identities.is_empty() { "none".into() } else { j.unmatched_identities.join(", ") },
+            j.input_tokens_total,
+            j.output_tokens_total,
+        ));
+        for q in &j.per_question {
+            out.push_str(&format!(
+                "    {} ({}): judged {}/{} ({} sealed, {} suggestion) answers: {}\n",
+                q.question_id,
+                q.question_set_versions.join(","),
+                q.judged_papers,
+                q.denominator,
+                q.sealed,
+                q.suggestion,
+                q.answers
+                    .iter()
+                    .map(|(a, n, ks)| format!("{a}={n} [{}]", ks.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
         }
         out
     }
@@ -2153,9 +2379,73 @@ impl CorpusReport {
             self.interpret.ready_for_analysis.len()
         ));
         out.push_str(&format!(
-            "    \"ready_definition\": \"{}\"\n",
+            "    \"ready_definition\": \"{}\",\n",
             json_escape(self.interpret.ready_definition)
         ));
+        let j = &self.interpret.judgments;
+        out.push_str("    \"judgments\": {\n");
+        out.push_str(&format!("      \"total_records\": {},\n", j.total_records));
+        out.push_str(&format!("      \"sealed_records\": {},\n", j.sealed_records));
+        out.push_str(&format!(
+            "      \"suggestion_records\": {},\n",
+            j.suggestion_records
+        ));
+        out.push_str(&format!(
+            "      \"papers_with_judgments\": {},\n",
+            list(&j.papers_with_judgments)
+        ));
+        out.push_str(&format!(
+            "      \"papers_without_judgments\": {},\n",
+            list(&j.papers_without_judgments)
+        ));
+        out.push_str(&format!(
+            "      \"unmatched_identities\": {},\n",
+            list(&j.unmatched_identities)
+        ));
+        out.push_str(&format!(
+            "      \"input_tokens_total\": {},\n",
+            j.input_tokens_total
+        ));
+        out.push_str(&format!(
+            "      \"output_tokens_total\": {},\n",
+            j.output_tokens_total
+        ));
+        out.push_str(
+            "      \"token_totals_basis\": \"measured tokens over all judgment records read\",\n",
+        );
+        out.push_str("      \"per_question\": [");
+        if j.per_question.is_empty() {
+            out.push_str("]\n");
+        } else {
+            out.push('\n');
+            for (i, q) in j.per_question.iter().enumerate() {
+                let answers: Vec<String> = q
+                    .answers
+                    .iter()
+                    .map(|(a, n, ks)| {
+                        format!(
+                            "{{\"answer\": \"{}\", \"count\": {}, \"keys\": {}}}",
+                            json_escape(a),
+                            n,
+                            list(ks)
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "        {{\"question_id\": \"{}\", \"question_set_versions\": {}, \"denominator\": {}, \"judged_papers\": {}, \"sealed\": {}, \"suggestion\": {}, \"answers\": [{}]}}{}\n",
+                    json_escape(&q.question_id),
+                    list(&q.question_set_versions),
+                    q.denominator,
+                    q.judged_papers,
+                    q.sealed,
+                    q.suggestion,
+                    answers.join(", "),
+                    if i + 1 < j.per_question.len() { "," } else { "" },
+                ));
+            }
+            out.push_str("      ]\n");
+        }
+        out.push_str("    }\n");
         out.push_str("  },\n");
         out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
         out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));

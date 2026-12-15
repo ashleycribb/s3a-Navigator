@@ -15,6 +15,7 @@ use s3a_core::TileType;
 use s3a_engine::MmapReader;
 use s3a_pack_scholar::records::{
     AcademicPaperRecord, AgentRegistryRecord, AiTraceRecord, HumanLrsRecord,
+    ScholarNoteClaimRecord,
 };
 use s3a_pack_scholar::{
     ScholarPaperBlobHeader, ScholarPaperRecord, ScholarTileType, AGENT_FLAG_ACTIVE,
@@ -361,6 +362,7 @@ fn decode_payload(
                 ]
             })
         }
+        ScholarTileType::NOTE_CLAIMS => decode_note_claims(data),
         TileType::DOCUMENT_STORE => decode_document_store(data),
         TileType::MANIFEST => decode_text(data, "manifest_text"),
         TileType::PROVENANCE => decode_text(data, "provenance_text"),
@@ -641,4 +643,121 @@ fn step_type_name(step_type: u32) -> &'static str {
         STEP_HALLUCINATION => "hallucination",
         _ => "unknown",
     }
+}
+
+/// Tile 20 (Research Notes & Verified Claims). Existing layout-v1
+/// payloads are `ScholarNoteClaimRecord` POD. Litmus judgments
+/// (Ashley, Dec 15, 2026: judgments live as Tile 20 verified-claim
+/// records) are a JSON-lines payload under layout v1 — the pinned
+/// scholar descriptor's current layout version is 1, so no layout
+/// v2 exists upstream yet — identified by a magic first line
+/// `{"s3a_tile20_judgments":1}`, then one JSON object per judgment
+/// with the approved schema: paper_identity, question_id,
+/// question_set_version, answer, probability, judge_model,
+/// judge_model_version, judged_at_sec, input_rung
+/// (metadata|abstract|full_text), input_tokens, output_tokens,
+/// seal_state (suggestion|sealed; suggestion-grade until the human
+/// gate seals — the reader never upgrades it). Re-judging appends
+/// records; nothing here overwrites. Invalid judgment lines make
+/// the tile unreadable with the reason, never fabricated records.
+/// Navigator is read-only: no writer for judgments exists yet.
+fn decode_note_claims(data: &[u8]) -> Result<Vec<TileRecordContent>, String> {
+    if let Ok(text) = std::str::from_utf8(data) {
+        let mut lines = text.lines();
+        if let Some(first) = lines.next() {
+            if first.trim() == r#"{"s3a_tile20_judgments":1}"# {
+                let mut records = Vec::new();
+                for line in lines {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    records.push(decode_judgment(records.len() as u32, line)?);
+                }
+                return Ok(records);
+            }
+        }
+    }
+    decode_pod::<ScholarNoteClaimRecord>(data, "note_claim", |r| {
+        vec![
+            u("claim_id", r.claim_id),
+            u("timestamp_sec", r.timestamp_sec),
+            t("session_uuid", session_hex(r.session_uuid)),
+            u("author_hash", r.author_hash),
+            f("confidence", r.confidence),
+            u("kind", r.kind as u64),
+            t("claim_kind", r.kind_str()),
+            u("flags", r.flags as u64),
+            b("tombstone", r.is_tombstone()),
+            u("citation_fingerprint_id", r.citation_fingerprint_id),
+            u("producer_id", r.producer_id),
+        ]
+    })
+}
+
+fn decode_judgment(record_index: u32, line: &str) -> Result<TileRecordContent, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("judgment record {record_index} JSON invalid: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("judgment record {record_index} is not a JSON object"))?;
+    let req_text = |name: &str| -> Result<String, String> {
+        obj.get(name)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| format!("judgment record {record_index} missing text field {name}"))
+    };
+    let req_u64 = |name: &str| -> Result<u64, String> {
+        obj.get(name)
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("judgment record {record_index} missing integer field {name}"))
+    };
+    let probability = obj
+        .get("probability")
+        .and_then(|x| x.as_f64())
+        .filter(|p| (0.0..=1.0).contains(p))
+        .ok_or_else(|| {
+            format!("judgment record {record_index} probability missing or outside 0..=1")
+        })?;
+    let input_rung = req_text("input_rung")?;
+    if !matches!(input_rung.as_str(), "metadata" | "abstract" | "full_text") {
+        return Err(format!(
+            "judgment record {record_index} input_rung {input_rung:?} not metadata|abstract|full_text"
+        ));
+    }
+    let seal_state = req_text("seal_state")?;
+    if !matches!(seal_state.as_str(), "suggestion" | "sealed") {
+        return Err(format!(
+            "judgment record {record_index} seal_state {seal_state:?} not suggestion|sealed"
+        ));
+    }
+    let answer = match obj.get("answer") {
+        Some(serde_json::Value::String(s)) => RecordFieldValue::Text(s.clone()),
+        Some(serde_json::Value::Bool(b)) => RecordFieldValue::Bool(*b),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(RecordFieldValue::U64)
+            .or_else(|| n.as_i64().map(RecordFieldValue::I64))
+            .or_else(|| n.as_f64().map(RecordFieldValue::F64))
+            .ok_or_else(|| format!("judgment record {record_index} answer number unreadable"))?,
+        _ => return Err(format!("judgment record {record_index} missing answer")),
+    };
+    Ok(TileRecordContent {
+        record_index,
+        kind: "litmus_judgment",
+        fields: vec![
+            t("paper_identity", req_text("paper_identity")?),
+            t("question_id", req_text("question_id")?),
+            t("question_set_version", req_text("question_set_version")?),
+            ("answer".to_string(), answer),
+            ("probability".to_string(), RecordFieldValue::F64(probability)),
+            t("judge_model", req_text("judge_model")?),
+            t("judge_model_version", req_text("judge_model_version")?),
+            u("judged_at_sec", req_u64("judged_at_sec")?),
+            t("input_rung", input_rung),
+            u("input_tokens", req_u64("input_tokens")?),
+            u("output_tokens", req_u64("output_tokens")?),
+            t("seal_state", seal_state),
+        ],
+    })
 }
