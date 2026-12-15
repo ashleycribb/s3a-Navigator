@@ -63,6 +63,31 @@ pub(crate) struct Floor {
     pub payload_hash_short: String,
 }
 
+/// Seal verdict for a tile descriptor (Navigator, Dec 15, 2026). The
+/// verdict is the file-level verification result applied to valid
+/// floors only: `Sealed`/`Unsealed`/`SealFailed` are reported only
+/// where derivation actually checked the seal; anything else is
+/// `NotChecked` and must never render as sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileSealVerdict {
+    Sealed,
+    Unsealed,
+    SealFailed,
+    NotChecked,
+}
+
+/// Public tile descriptor for viewers/agents (Navigator, Dec 15,
+/// 2026): one valid floor's index, type, record count, size, and
+/// seal verdict. Invalid/torn tiles are absent, matching floors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileDescriptor {
+    pub index: u32,
+    pub type_id: u32,
+    pub record_count: u32,
+    pub size_bytes: u32,
+    pub seal: TileSealVerdict,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ManifestState {
     Text(String),

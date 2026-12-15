@@ -34,16 +34,23 @@ fn sealed_fixture_descriptors_carry_type_and_verified_seal() {
 }
 
 #[test]
-fn unsealed_fixture_reports_unsealed_not_sealed() {
-    let bytes = load_bytes("hyper-tile/unsealed_with_manifest.s3a");
+fn unsealed_bytes_report_unsealed_not_sealed() {
+    // Every hyper-tile fixture carries a valid seal trailer (checked
+    // Dec 15: verification_report seal=sealed for all of them,
+    // including unsealed_with_manifest.s3a). Derive truly unsealed
+    // bytes by truncating to one tile slot (probed Dec 15:
+    // seal_status becomes unsealed; truncating only the 352-byte
+    // trailer still verifies sealed).
+    let mut bytes = load_bytes("hyper-tile/at08_sealed_manifest.s3a");
+    bytes.truncate(512 + 128 * 1024);
     let descriptors = tile_descriptors_for_bytes(&bytes, &[])
-        .expect("unsealed fixture descriptors");
+        .expect("unsealed bytes descriptors");
     assert!(!descriptors.is_empty(), "expected tile descriptors");
     assert!(
         descriptors
             .iter()
             .all(|d| d.seal == TileSealVerdict::Unsealed),
-        "unsealed fixture must never report Sealed, got {descriptors:?}"
+        "unsealed bytes must never report Sealed, got {descriptors:?}"
     );
 }
 

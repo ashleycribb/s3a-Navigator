@@ -22,7 +22,7 @@ pub use error::KiteError;
 pub use front_matter::{parse_front_matter, parse_front_matter_bytes, FrontMatter};
 pub use open::{
     close, hit_test, open, open_path, open_verified, proceed_to_warehouse,
-    scholar_paper_records, verification_report, Handle, ScholarRoots,
+    scholar_paper_records, tile_descriptors_for_bytes, verification_report, Handle, ScholarRoots,
 };
 pub use page::render_page;
 pub use render::{
@@ -30,5 +30,5 @@ pub use render::{
     RenderFrame, SemanticNode, TextRun, PAINT_BACKGROUND,
 };
 pub use report::KiteVerificationReport;
-pub use types::Hit;
+pub use types::{Hit, TileDescriptor, TileSealVerdict};
 pub use verify::DerivedVerification;
