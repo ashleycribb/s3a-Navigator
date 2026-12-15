@@ -8,8 +8,8 @@
 use std::process::ExitCode;
 
 use s3a_navigator_shell::{
-    manifest_with_source, parse_cli_args, vault_view_with_source, CliArgs,
-    PackTileDescriptorSource, VaultView,
+    manifest_with_source, parse_cli_args, records_report_with_source, vault_view_with_source,
+    CliArgs, PackTileDescriptorSource, PackTileRecordSource, VaultView,
 };
 
 fn cli() -> Result<CliArgs, String> {
@@ -21,6 +21,24 @@ fn cli() -> Result<CliArgs, String> {
 /// the JSON, not a silent pass.
 fn run_json(args: &CliArgs) -> ExitCode {
     match std::fs::read(&args.path) {
+        Ok(bytes) if args.records => {
+            // Agent records mode: decoded tile contents with seal
+            // state attached; errors (missing tile, non-archive)
+            // are in the JSON and fail the exit code.
+            let report = records_report_with_source(
+                &args.path.display().to_string(),
+                &bytes,
+                args.selector(),
+                args.limit,
+                &PackTileRecordSource,
+            );
+            print!("{}", report.to_json());
+            if report.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Ok(bytes) => {
             let manifest = manifest_with_source(
                 &args.path.display().to_string(),

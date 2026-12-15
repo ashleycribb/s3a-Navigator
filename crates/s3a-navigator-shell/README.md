@@ -86,3 +86,29 @@ verification derivation), and the shell's `PackTileDescriptorSource`
 feeds the adapter in both `--json` and GUI/text modes. Pack failure
 falls back to slot enumeration with an "engine descriptors
 unavailable" warning. New dependency named: `s3a-pack-kite` (path).
+
+## Agent records mode (`--records`, Dec 15, 2026 iteration)
+
+Contents, not only structure — S3A's original purpose is a medium
+for an academic corpus that AI agents read the contents of:
+
+```
+s3a-navigator --records <file.s3a>          # all tiles
+s3a-navigator --tile 2 <file.s3a>           # one tile by index
+s3a-navigator --type 12 --limit 5 <file.s3a>  # corpus, capped
+```
+
+Emits versioned JSON (`schema: s3a-navigator-records`,
+`schema_version: 1`): per tile the descriptor (index/type/kind/
+first-cut/record-count/size/seal-state) plus decoded `records[]`
+with fields as stored, `total_records`, `returned_records`,
+`truncated`, `withheld_count`, and `unreadable` (reason stated,
+records never fabricated). Default limit is 100 records per tile;
+`--limit` changes it. Decoders today: Tile 10 human LRS, 11 AI
+trace, 12 corpus (v1 paper metadata and v2 paper JSON, reassembled
+across chunk tiles and emitted on the chunk-0 tile), 18 agent
+registry, 78 manifest text, provenance text. Other types and Edge
+tiles report `unreadable` with the reason. Payload CRC is checked
+before decoding; records withheld by a consent-withdrawn mark are
+excluded and counted, matching the pack's paper enumeration.
+Read-only; records mode implies JSON and bypasses the GPUI window.

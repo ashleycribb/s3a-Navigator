@@ -407,37 +407,104 @@ impl Manifest {
     }
 }
 
-/// CLI options: one `.s3a` path plus agent manifest mode.
+/// Default per-tile record cap in records mode: contents are
+/// agent-readable without dumping a huge tile by default.
+pub const DEFAULT_RECORD_LIMIT: usize = 100;
+
+/// CLI options: one `.s3a` path, agent manifest mode, and agent
+/// records mode (`--records` / `--tile` / `--type` / `--limit`,
+/// which imply JSON).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliArgs {
     pub path: PathBuf,
     pub json: bool,
+    pub records: bool,
+    pub tile: Option<u32>,
+    pub tile_type: Option<u32>,
+    pub limit: usize,
 }
 
-/// Parse CLI args: `[--json] <file.s3a>` in either order. Unknown
-/// flags are an error, never silently ignored.
+impl CliArgs {
+    pub fn selector(&self) -> TileSelector {
+        match (self.tile, self.tile_type) {
+            (Some(i), _) => TileSelector::Index(i),
+            (_, Some(t)) => TileSelector::Type(t),
+            _ => TileSelector::All,
+        }
+    }
+}
+
+/// Parse CLI args: `[--json] [--records] [--tile N] [--type N]
+/// [--limit N] <file.s3a>` in any order (`--tile=N` form accepted).
+/// Unknown flags and `--tile`+`--type` together are errors, never
+/// silently ignored.
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut json = false;
+    let mut records = false;
+    let mut tile: Option<u32> = None;
+    let mut tile_type: Option<u32> = None;
+    let mut limit = DEFAULT_RECORD_LIMIT;
     let mut paths: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_ref() {
+    let mut iter = args.into_iter().map(|s| s.as_ref().to_string()).peekable();
+    let parse_u32 = |flag: &str, value: &str| -> Result<u32, String> {
+        value
+            .parse::<u32>()
+            .map_err(|_| format!("{flag} expects a non-negative integer, got {value}"))
+    };
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |flag: &str| -> Result<String, String> {
+            match &inline {
+                Some(v) => Ok(v.clone()),
+                None => iter
+                    .next()
+                    .ok_or_else(|| format!("{flag} expects a value")),
+            }
+        };
+        match flag.as_str() {
             "--json" => json = true,
+            "--records" => records = true,
+            "--tile" => {
+                records = true;
+                tile = Some(parse_u32("--tile", &value("--tile")?)?);
+            }
+            "--type" => {
+                records = true;
+                tile_type = Some(parse_u32("--type", &value("--type")?)?);
+            }
+            "--limit" => {
+                records = true;
+                limit = parse_u32("--limit", &value("--limit")?)? as usize;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag: {other}"));
             }
-            other => paths.push(other.to_string()),
+            _ => paths.push(arg),
         }
+    }
+    if tile.is_some() && tile_type.is_some() {
+        return Err("--tile and --type cannot be combined".to_string());
     }
     match paths.len() {
         1 => Ok(CliArgs {
             path: parse_args(paths)?,
-            json,
+            json: json || records,
+            records,
+            tile,
+            tile_type,
+            limit,
         }),
-        _ => Err("usage: s3a-navigator [--json] <file.s3a>".to_string()),
+        _ => Err(
+            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N] <file.s3a>"
+                .to_string(),
+        ),
     }
 }
 
@@ -624,5 +691,313 @@ pub fn vault_view_with_source(
     match source.descriptors(bytes) {
         Ok(descriptors) => vault_view_with_descriptors(name, bytes, &descriptors),
         Err(_) => inspect_s3a_bytes(name, bytes),
+    }
+}
+
+/// Which tiles a records read selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileSelector {
+    All,
+    Index(u32),
+    Type(u32),
+}
+
+impl TileSelector {
+    fn describe(self) -> String {
+        match self {
+            TileSelector::All => "all".to_string(),
+            TileSelector::Index(i) => format!("index:{i}"),
+            TileSelector::Type(t) => format!("type:{t}"),
+        }
+    }
+}
+
+/// One stored record field value in the records report.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordFieldValue {
+    Null,
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Text(String),
+    List(Vec<RecordFieldValue>),
+    Object(Vec<(String, RecordFieldValue)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileRecord {
+    pub record_index: u32,
+    pub kind: &'static str,
+    pub fields: Vec<(String, RecordFieldValue)>,
+}
+
+/// One tile's decoded contents with descriptor and seal state
+/// attached, so an agent reads contents and knows how much to
+/// trust them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordsTile {
+    pub index: u32,
+    pub type_id: Option<u32>,
+    pub kind: Option<&'static str>,
+    pub first_cut: Option<bool>,
+    pub record_count: Option<u32>,
+    pub size_bytes: u64,
+    pub seal_state: &'static str,
+    pub total_records: u64,
+    pub truncated: bool,
+    pub withheld_count: u32,
+    pub unreadable: Option<String>,
+    pub records: Vec<TileRecord>,
+}
+
+/// Agent records schema. Bump on breaking shape change.
+pub const RECORDS_SCHEMA: &str = "s3a-navigator-records";
+pub const RECORDS_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordsReport {
+    pub path: String,
+    pub name: String,
+    pub selector: String,
+    pub limit: usize,
+    pub tiles: Vec<RecordsTile>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Source of decoded tile contents for archive bytes.
+pub trait TileRecordSource {
+    fn tile_contents(
+        &self,
+        bytes: &[u8],
+        selector: TileSelector,
+        limit: usize,
+    ) -> Result<Vec<RecordsTile>, String>;
+}
+
+/// Pack-backed record source: `s3a-pack-kite`'s
+/// `tile_records_for_bytes` (valid floors, CRC-checked payloads,
+/// consent-mark withholding, seal verdict per tile). No pinned
+/// signer keys, matching the descriptor source.
+pub struct PackTileRecordSource;
+
+impl TileRecordSource for PackTileRecordSource {
+    fn tile_contents(
+        &self,
+        bytes: &[u8],
+        selector: TileSelector,
+        limit: usize,
+    ) -> Result<Vec<RecordsTile>, String> {
+        let pack_selector = match selector {
+            TileSelector::All => s3a_pack_kite::TileSelector::All,
+            TileSelector::Index(i) => s3a_pack_kite::TileSelector::Index(i),
+            TileSelector::Type(t) => s3a_pack_kite::TileSelector::Type(t),
+        };
+        let contents = s3a_pack_kite::tile_records_for_bytes(bytes, &[], pack_selector, limit)
+            .map_err(|e| format!("{}: {}", e.code(), e.message()))?;
+        Ok(contents
+            .into_iter()
+            .map(|c| RecordsTile {
+                index: c.descriptor.index,
+                type_id: Some(c.descriptor.type_id),
+                kind: Some(tile_kind_label(Some(c.descriptor.type_id))),
+                first_cut: Some(is_first_cut(Some(c.descriptor.type_id))),
+                record_count: Some(c.descriptor.record_count),
+                size_bytes: c.descriptor.size_bytes as u64,
+                seal_state: match c.descriptor.seal {
+                    s3a_pack_kite::TileSealVerdict::Sealed => SealState::Sealed.label(),
+                    s3a_pack_kite::TileSealVerdict::Unsealed => SealState::Unsealed.label(),
+                    s3a_pack_kite::TileSealVerdict::SealFailed => SealState::SealFailed.label(),
+                    s3a_pack_kite::TileSealVerdict::NotChecked => SealState::Unverified.label(),
+                },
+                total_records: c.total_records,
+                truncated: c.truncated,
+                withheld_count: c.withheld_count,
+                unreadable: c.unreadable,
+                records: c
+                    .records
+                    .into_iter()
+                    .map(|r| TileRecord {
+                        record_index: r.record_index,
+                        kind: r.kind,
+                        fields: r
+                            .fields
+                            .into_iter()
+                            .map(|(n, v)| (n, convert_value(v)))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+}
+
+fn convert_value(v: s3a_pack_kite::RecordFieldValue) -> RecordFieldValue {
+    use s3a_pack_kite::RecordFieldValue as P;
+    match v {
+        P::Null => RecordFieldValue::Null,
+        P::Bool(b) => RecordFieldValue::Bool(b),
+        P::U64(n) => RecordFieldValue::U64(n),
+        P::I64(n) => RecordFieldValue::I64(n),
+        P::F64(n) => RecordFieldValue::F64(n),
+        P::Text(s) => RecordFieldValue::Text(s),
+        P::List(items) => {
+            RecordFieldValue::List(items.into_iter().map(convert_value).collect())
+        }
+        P::Object(fields) => RecordFieldValue::Object(
+            fields
+                .into_iter()
+                .map(|(n, v)| (n, convert_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Records report from a source. Source failure is an error in the
+/// report (tiles empty), never fabricated contents.
+pub fn records_report_with_source(
+    path: &str,
+    bytes: &[u8],
+    selector: TileSelector,
+    limit: usize,
+    source: &dyn TileRecordSource,
+) -> RecordsReport {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let mut report = RecordsReport {
+        path: path.to_string(),
+        name,
+        selector: selector.describe(),
+        limit,
+        tiles: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+    match source.tile_contents(bytes, selector, limit) {
+        Ok(tiles) => {
+            if tiles.is_empty() {
+                report
+                    .warnings
+                    .push("no tiles matched the selector".to_string());
+            }
+            report.tiles = tiles;
+        }
+        Err(e) => report.errors.push(e),
+    }
+    report
+}
+
+fn json_value(v: &RecordFieldValue) -> String {
+    match v {
+        RecordFieldValue::Null => "null".to_string(),
+        RecordFieldValue::Bool(b) => b.to_string(),
+        RecordFieldValue::U64(n) => n.to_string(),
+        RecordFieldValue::I64(n) => n.to_string(),
+        // Non-finite floats are not JSON; state null, never invent.
+        RecordFieldValue::F64(n) if n.is_finite() => format!("{n}"),
+        RecordFieldValue::F64(_) => "null".to_string(),
+        RecordFieldValue::Text(s) => format!("\"{}\"", json_escape(s)),
+        RecordFieldValue::List(items) => {
+            let inner: Vec<String> = items.iter().map(json_value).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        RecordFieldValue::Object(fields) => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(n, v)| format!("\"{}\": {}", json_escape(n), json_value(v)))
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+    }
+}
+
+impl RecordsReport {
+    /// Stable JSON rendering (hand-rolled: zero new dependencies).
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema\": \"{RECORDS_SCHEMA}\",\n"));
+        out.push_str(&format!(
+            "  \"schema_version\": {RECORDS_SCHEMA_VERSION},\n"
+        ));
+        out.push_str(&format!("  \"path\": \"{}\",\n", json_escape(&self.path)));
+        out.push_str(&format!("  \"name\": \"{}\",\n", json_escape(&self.name)));
+        out.push_str(&format!(
+            "  \"selector\": \"{}\",\n",
+            json_escape(&self.selector)
+        ));
+        out.push_str(&format!("  \"limit\": {},\n", self.limit));
+        out.push_str("  \"tiles\": [");
+        if self.tiles.is_empty() {
+            out.push_str("],\n");
+        } else {
+            out.push('\n');
+            for (i, tile) in self.tiles.iter().enumerate() {
+                let kind = tile
+                    .kind
+                    .map(|k| format!("\"{}\"", json_escape(k)))
+                    .unwrap_or_else(|| "null".into());
+                let first_cut = tile
+                    .first_cut
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "null".into());
+                let unreadable = tile
+                    .unreadable
+                    .as_ref()
+                    .map(|u| format!("\"{}\"", json_escape(u)))
+                    .unwrap_or_else(|| "null".into());
+                out.push_str(&format!(
+                    "    {{\"index\": {}, \"type_id\": {}, \"kind\": {}, \"first_cut\": {}, \"record_count\": {}, \"size_bytes\": {}, \"seal_state\": \"{}\", \"total_records\": {}, \"returned_records\": {}, \"truncated\": {}, \"withheld_count\": {}, \"unreadable\": {}, \"records\": [",
+                    tile.index,
+                    json_opt_u32(tile.type_id),
+                    kind,
+                    first_cut,
+                    json_opt_u32(tile.record_count),
+                    tile.size_bytes,
+                    tile.seal_state,
+                    tile.total_records,
+                    tile.records.len(),
+                    tile.truncated,
+                    tile.withheld_count,
+                    unreadable,
+                ));
+                if tile.records.is_empty() {
+                    out.push_str("]}");
+                } else {
+                    out.push('\n');
+                    for (j, rec) in tile.records.iter().enumerate() {
+                        let fields: Vec<String> = rec
+                            .fields
+                            .iter()
+                            .map(|(n, v)| format!("\"{}\": {}", json_escape(n), json_value(v)))
+                            .collect();
+                        out.push_str(&format!(
+                            "      {{\"record_index\": {}, \"kind\": \"{}\", \"fields\": {{{}}}}}{}\n",
+                            rec.record_index,
+                            rec.kind,
+                            fields.join(", "),
+                            if j + 1 < tile.records.len() { "," } else { "" },
+                        ));
+                    }
+                    out.push_str("    ]}");
+                }
+                out.push_str(if i + 1 < self.tiles.len() { ",\n" } else { "\n" });
+            }
+            out.push_str("  ],\n");
+        }
+        let list = |items: &[String]| -> String {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
+        out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
+        out.push_str("}\n");
+        out
     }
 }
