@@ -69,3 +69,20 @@ layer checks them — the manifest never claims a seal it did not
 verify. Invalid files still produce a manifest (errors populated)
 with a nonzero exit. Read-only; `--json` bypasses the GPUI window
 even in `gpui-shell` builds.
+
+## Engine descriptor adapter (Dec 15, 2026 iteration)
+
+`manifest_with_descriptors` / `vault_view_with_descriptors` merge
+engine tile descriptors (`EngineTile`: index, type_id, record_count,
+size, verified seal verdict) over slot enumeration, populating
+kind/first-cut (10/11/12/18) and real seal states. Only an explicit
+verified verdict renders sealed/unsealed/failed; `NotChecked` stays
+`unverified`. Manifests now carry `descriptor_source`
+(`"engine"` or `"slot-enumeration"`, additive in schema v1).
+
+Blocker: `s3a-pack-kite` builds floor descriptors internally
+(`Handle::floors()` and `Floor` are `pub(crate)`) and exposes no
+public listing; `s3a-engine`/`s3a-core` are external git
+dependencies. Until the pack exposes a public descriptor listing,
+no in-tree source feeds the adapter and real files still report
+slot-enumeration with honest nulls.

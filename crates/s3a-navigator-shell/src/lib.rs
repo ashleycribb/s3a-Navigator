@@ -251,6 +251,10 @@ pub struct Manifest {
     pub torn_tail: bool,
     pub trailing_bytes: u64,
     pub tiles: Vec<ManifestTile>,
+    /// Where tile descriptors came from: "engine" when the pack/engine
+    /// listing supplied them, "slot-enumeration" when slots were only
+    /// counted (types/seals unknown). Additive in schema v1.
+    pub descriptor_source: &'static str,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -308,6 +312,7 @@ pub fn manifest_for_bytes(path: &str, bytes: &[u8]) -> Manifest {
         torn_tail,
         trailing_bytes,
         tiles,
+        descriptor_source: "slot-enumeration",
         warnings,
         errors,
     }
@@ -355,6 +360,10 @@ impl Manifest {
         out.push_str(&format!(
             "  \"tile_slot_count\": {},\n",
             self.tiles.len()
+        ));
+        out.push_str(&format!(
+            "  \"descriptor_source\": \"{}\",\n",
+            self.descriptor_source
         ));
         out.push_str("  \"tiles\": [");
         if self.tiles.is_empty() {
@@ -430,4 +439,131 @@ where
         }),
         _ => Err("usage: s3a-navigator [--json] <file.s3a>".to_string()),
     }
+}
+
+/// Seal verdict as the engine/pack layer reports it. Only an explicit
+/// verified verdict may render as sealed/unsealed/failed; anything the
+/// engine did not check stays `Unverified` in the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineSeal {
+    VerifiedSealed,
+    VerifiedUnsealed,
+    VerificationFailed,
+    NotChecked,
+}
+
+impl EngineSeal {
+    fn to_seal_state(self) -> SealState {
+        match self {
+            EngineSeal::VerifiedSealed => SealState::Sealed,
+            EngineSeal::VerifiedUnsealed => SealState::Unsealed,
+            EngineSeal::VerificationFailed => SealState::SealFailed,
+            EngineSeal::NotChecked => SealState::Unverified,
+        }
+    }
+}
+
+/// One tile descriptor from the engine/pack listing layer (the pack's
+/// floor list: index, type_id, record_count, size_bytes, plus the
+/// verification verdict). The shell consumes descriptors through this
+/// boundary; it does not parse tile headers or verify seals itself.
+///
+/// Blocker (Dec 15, 2026): `s3a-pack-kite` builds these floors
+/// internally (`Handle::floors()` is `pub(crate)`, `Floor` is
+/// `pub(crate)`) and exposes no public descriptor listing; the engine
+/// (`s3a-engine`/`s3a-core`) is an external git dependency. Until the
+/// pack exposes a public listing, no in-tree source feeds this
+/// boundary and manifests stay slot-enumeration with honest nulls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineTile {
+    pub index: u32,
+    pub type_id: u32,
+    pub record_count: Option<u32>,
+    pub size_bytes: Option<u64>,
+    pub seal: EngineSeal,
+}
+
+/// Source of engine tile descriptors for archive bytes. Implemented by
+/// the pack/engine adapter when a public listing exists.
+pub trait TileDescriptorSource {
+    fn descriptors(&self, bytes: &[u8]) -> Result<Vec<EngineTile>, String>;
+}
+
+/// Merge engine descriptors into a slot-enumeration manifest: known
+/// tiles gain type/kind/first-cut/record-count and their verified seal
+/// state. Duplicate or out-of-range descriptors warn and do not apply;
+/// tiles without a descriptor keep honest nulls/unverified.
+pub fn manifest_with_descriptors(
+    path: &str,
+    bytes: &[u8],
+    descriptors: &[EngineTile],
+) -> Manifest {
+    let mut manifest = manifest_for_bytes(path, bytes);
+    if descriptors.is_empty() {
+        return manifest;
+    }
+    manifest.descriptor_source = "engine";
+    let mut seen = std::collections::HashSet::new();
+    for d in descriptors {
+        if !seen.insert(d.index) {
+            manifest
+                .warnings
+                .push(format!("duplicate descriptor for tile {}; ignored", d.index));
+            continue;
+        }
+        match manifest.tiles.iter_mut().find(|t| t.index == d.index) {
+            Some(tile) => {
+                tile.type_id = Some(d.type_id);
+                tile.kind = Some(tile_kind_label(Some(d.type_id)));
+                tile.first_cut = Some(is_first_cut(Some(d.type_id)));
+                tile.record_count = d.record_count;
+                if let Some(size) = d.size_bytes {
+                    tile.size_bytes = size;
+                }
+                tile.seal_state = d.seal.to_seal_state().label();
+            }
+            None => manifest.warnings.push(format!(
+                "descriptor for tile {} has no matching slot; ignored",
+                d.index
+            )),
+        }
+    }
+    manifest
+}
+
+/// Vault view with engine descriptors merged over slot enumeration,
+/// for the GUI/text listing. Same honesty rules as the manifest.
+pub fn vault_view_with_descriptors(
+    name: &str,
+    bytes: &[u8],
+    descriptors: &[EngineTile],
+) -> Result<VaultView, ShellError> {
+    let base = inspect_s3a_bytes(name, bytes)?;
+    let mut seen = std::collections::HashSet::new();
+    let tiles = base
+        .rows
+        .iter()
+        .map(|row| {
+            let d = descriptors
+                .iter()
+                .find(|d| d.index == row.index && seen.insert(d.index));
+            match d {
+                Some(d) => TileDescriptor {
+                    index: row.index,
+                    type_id: Some(d.type_id),
+                    record_count: d.record_count,
+                    size_bytes: d.size_bytes.unwrap_or(row.size_bytes),
+                    seal: d.seal.to_seal_state(),
+                },
+                None => TileDescriptor {
+                    index: row.index,
+                    type_id: row.type_id,
+                    record_count: row.record_count,
+                    size_bytes: row.size_bytes,
+                    seal: SealState::Unverified,
+                },
+            }
+        })
+        .collect();
+    Ok(build_vault_view(name, tiles, base.torn_tail))
 }
