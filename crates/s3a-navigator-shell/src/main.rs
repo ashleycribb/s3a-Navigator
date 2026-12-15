@@ -7,11 +7,36 @@
 
 use std::process::ExitCode;
 
-use s3a_navigator_shell::{inspect_s3a_bytes, parse_args, VaultView};
+use s3a_navigator_shell::{inspect_s3a_bytes, manifest_for_bytes, parse_cli_args, CliArgs, VaultView};
 
-fn load_view() -> Result<VaultView, String> {
-    let path = parse_args(std::env::args().skip(1))?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn cli() -> Result<CliArgs, String> {
+    parse_cli_args(std::env::args().skip(1))
+}
+
+/// Agent manifest mode: print JSON manifest, exit failure only when
+/// the file is not a readable S3A header. Torn tail is a warning in
+/// the JSON, not a silent pass.
+fn run_json(args: &CliArgs) -> ExitCode {
+    match std::fs::read(&args.path) {
+        Ok(bytes) => {
+            let manifest = manifest_for_bytes(&args.path.display().to_string(), &bytes);
+            print!("{}", manifest.to_json());
+            if manifest.header_valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("s3a-navigator: {}: {e}", args.path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load_view(args: &CliArgs) -> Result<VaultView, String> {
+    let path = &args.path;
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -21,7 +46,17 @@ fn load_view() -> Result<VaultView, String> {
 
 #[cfg(not(feature = "gpui-shell"))]
 fn main() -> ExitCode {
-    match load_view() {
+    let args = match cli() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("s3a-navigator: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.json {
+        return run_json(&args);
+    }
+    match load_view(&args) {
         Ok(view) => {
             print!("{}", view.render_text());
             ExitCode::SUCCESS
@@ -108,7 +143,17 @@ mod gui {
 
 #[cfg(feature = "gpui-shell")]
 fn main() -> ExitCode {
-    match load_view() {
+    let args = match cli() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("s3a-navigator: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.json {
+        return run_json(&args);
+    }
+    match load_view(&args) {
         Ok(view) => {
             gui::run(view);
             ExitCode::SUCCESS

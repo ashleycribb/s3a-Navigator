@@ -50,3 +50,22 @@ viewer (GPUI Linux AT-SPI static-text exposure is a known gap);
 "anyone can use an .s3a file" is not true until that pass is done.
 
 Arke (AGPL) was design reference only; no code reuse.
+
+## Agent manifest mode (`--json`)
+
+An AI agent can know what is in an `.s3a` backup without the GUI:
+
+```
+s3a-navigator --json <file.s3a>
+```
+
+Emits a versioned JSON manifest (`schema: s3a-navigator-manifest`,
+`schema_version: 1`): path, size, magic/header validity, tile slots
+with index/type/kind/first-cut/record-count/size/seal-state,
+torn-tail and trailing-bytes flags, warnings, errors. Unknowns are
+honest: `type_id`, `kind`, `first_cut`, and `record_count` are
+`null` and `seal_state` is `"unverified"` until the engine/pack
+layer checks them — the manifest never claims a seal it did not
+verify. Invalid files still produce a manifest (errors populated)
+with a nonzero exit. Read-only; `--json` bypasses the GPUI window
+even in `gpui-shell` builds.

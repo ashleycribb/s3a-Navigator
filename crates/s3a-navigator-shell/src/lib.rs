@@ -217,3 +217,217 @@ where
         _ => Err("usage: s3a-navigator <file.s3a> (one file)".to_string()),
     }
 }
+
+/// Agent-facing manifest schema. Bump on any breaking shape change;
+/// agents key off `schema` + `schema_version`, never off field order.
+pub const MANIFEST_SCHEMA: &str = "s3a-navigator-manifest";
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// One tile slot in the agent manifest. `None` fields serialize as
+/// JSON null: unknown is stated, never invented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestTile {
+    pub index: u32,
+    pub type_id: Option<u32>,
+    /// First-cut kind name ("Corpus", ...) when type is known.
+    pub kind: Option<&'static str>,
+    /// `None` when type unknown — membership unknown, not false.
+    pub first_cut: Option<bool>,
+    pub record_count: Option<u32>,
+    pub size_bytes: u64,
+    pub seal_state: &'static str,
+}
+
+/// Machine-readable manifest of an `.s3a` file for agents: what is in
+/// this backup, without the GUI. Read-only; seal state stays
+/// `unverified` until the engine/pack layer checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub magic_valid: bool,
+    pub header_valid: bool,
+    pub torn_tail: bool,
+    pub trailing_bytes: u64,
+    pub tiles: Vec<ManifestTile>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Build a manifest from raw bytes. Never fails: an invalid file
+/// still yields a manifest whose errors say why, so an agent can
+/// report the backup's state instead of crashing on it.
+pub fn manifest_for_bytes(path: &str, bytes: &[u8]) -> Manifest {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let magic_valid = bytes.len() >= 4 && &bytes[..4] == S3A_MAGIC;
+    let header_valid = magic_valid && bytes.len() >= FILE_HEADER_SIZE;
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    if !magic_valid {
+        errors.push("not an S3A file (missing S3A1 magic)".to_string());
+    } else if !header_valid {
+        errors.push(format!(
+            "file too short for S3A header: {} byte(s)",
+            bytes.len()
+        ));
+    }
+    let (tiles, torn_tail, trailing_bytes) = if header_valid {
+        let body = bytes.len() - FILE_HEADER_SIZE;
+        let slots = body / HYPER_TILE_SIZE;
+        let trailing = (body % HYPER_TILE_SIZE) as u64;
+        if trailing != 0 {
+            warnings.push(format!(
+                "torn tail: {trailing} trailing byte(s) after last full tile slot"
+            ));
+        }
+        let tiles = (0..slots)
+            .map(|i| ManifestTile {
+                index: i as u32,
+                type_id: None,
+                kind: None,
+                first_cut: None,
+                record_count: None,
+                size_bytes: HYPER_TILE_SIZE as u64,
+                seal_state: SealState::Unverified.label(),
+            })
+            .collect();
+        (tiles, trailing != 0, trailing)
+    } else {
+        (Vec::new(), false, 0)
+    };
+    Manifest {
+        path: path.to_string(),
+        name,
+        size_bytes: bytes.len() as u64,
+        magic_valid,
+        header_valid,
+        torn_tail,
+        trailing_bytes,
+        tiles,
+        warnings,
+        errors,
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_opt_u32(v: Option<u32>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "null".into())
+}
+
+impl Manifest {
+    /// Stable JSON rendering (hand-rolled: zero new dependencies).
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema\": \"{MANIFEST_SCHEMA}\",\n"));
+        out.push_str(&format!(
+            "  \"schema_version\": {MANIFEST_SCHEMA_VERSION},\n"
+        ));
+        out.push_str(&format!("  \"path\": \"{}\",\n", json_escape(&self.path)));
+        out.push_str(&format!("  \"name\": \"{}\",\n", json_escape(&self.name)));
+        out.push_str(&format!("  \"size_bytes\": {},\n", self.size_bytes));
+        out.push_str(&format!("  \"magic_valid\": {},\n", self.magic_valid));
+        out.push_str(&format!("  \"header_valid\": {},\n", self.header_valid));
+        out.push_str(&format!("  \"torn_tail\": {},\n", self.torn_tail));
+        out.push_str(&format!(
+            "  \"trailing_bytes\": {},\n",
+            self.trailing_bytes
+        ));
+        out.push_str(&format!(
+            "  \"tile_slot_count\": {},\n",
+            self.tiles.len()
+        ));
+        out.push_str("  \"tiles\": [");
+        if self.tiles.is_empty() {
+            out.push_str("],\n");
+        } else {
+            out.push('\n');
+            for (i, t) in self.tiles.iter().enumerate() {
+                let kind = t
+                    .kind
+                    .map(|k| format!("\"{}\"", json_escape(k)))
+                    .unwrap_or_else(|| "null".into());
+                let first_cut = t
+                    .first_cut
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "null".into());
+                out.push_str(&format!(
+                    "    {{\"index\": {}, \"type_id\": {}, \"kind\": {}, \"first_cut\": {}, \"record_count\": {}, \"size_bytes\": {}, \"seal_state\": \"{}\"}}{}\n",
+                    t.index,
+                    json_opt_u32(t.type_id),
+                    kind,
+                    first_cut,
+                    json_opt_u32(t.record_count),
+                    t.size_bytes,
+                    t.seal_state,
+                    if i + 1 < self.tiles.len() { "," } else { "" },
+                ));
+            }
+            out.push_str("  ],\n");
+        }
+        let list = |items: &[String]| -> String {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
+        out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// CLI options: one `.s3a` path plus agent manifest mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliArgs {
+    pub path: PathBuf,
+    pub json: bool,
+}
+
+/// Parse CLI args: `[--json] <file.s3a>` in either order. Unknown
+/// flags are an error, never silently ignored.
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut json = false;
+    let mut paths: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_ref() {
+            "--json" => json = true,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown flag: {other}"));
+            }
+            other => paths.push(other.to_string()),
+        }
+    }
+    match paths.len() {
+        1 => Ok(CliArgs {
+            path: parse_args(paths)?,
+            json,
+        }),
+        _ => Err("usage: s3a-navigator [--json] <file.s3a>".to_string()),
+    }
+}
