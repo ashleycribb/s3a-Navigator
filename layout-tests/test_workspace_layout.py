@@ -116,13 +116,32 @@ class WorkspaceLayoutTests(unittest.TestCase):
         data = _load_toml(HOST_CRATE)
         self.assertIn("package", data)
         self.assertEqual(data["package"].get("name"), "s3a-kite")
-        self.assertFalse(
-            _has_dep(data, "s3a-pack-kite"),
-            "crates/s3a-kite must have no pack dependency until the pack exists (DD-121)",
-        )
-        # The pack crate itself is created in build-plan step 3 and is
-        # asserted by layout-tests/test_pack_skeleton.py (AT-01, AT-42).
-        # It must remain out of the workspace (test_02 / DD-121).
+        # DD-121: no pack dependency until the pack exists. Once it does, the
+        # host may path-depend on crates/s3a-pack-kite (and stays excluded;
+        # exclusion is test_02).
+        pack_manifest = REPO_ROOT / "crates" / "s3a-pack-kite" / "Cargo.toml"
+        dep = None
+        for table in _dep_tables(data):
+            if "s3a-pack-kite" in table:
+                dep = table["s3a-pack-kite"]
+                break
+        if not pack_manifest.is_file():
+            self.assertIsNone(
+                dep,
+                "crates/s3a-kite must have no pack dependency until the pack exists (DD-121)",
+            )
+        elif dep is not None:
+            self.assertIsInstance(dep, dict, "host pack dependency must be a path table (DD-121)")
+            self.assertIn("path", dep, "host pack dependency must be a path dependency (DD-121)")
+            self.assertNotIn("git", dep, "host pack dependency must not be a git dependency (DD-121)")
+            path = dep["path"]
+            self.assertIsInstance(path, str, "host pack path must be a string (DD-121)")
+            resolved = (HOST_CRATE.parent / path).resolve()
+            self.assertEqual(
+                resolved,
+                pack_manifest.parent.resolve(),
+                "host path dependency must point at crates/s3a-pack-kite (DD-121)",
+            )
 
     def test_07_vendor_pin_file_records_the_navigator_fork(self) -> None:
         self.assertTrue(PIN_PATH.is_file(), f"missing vendor pin file: {PIN_PATH}")

@@ -24,3 +24,6 @@ bytemuck = { version = "1.18", features = ["derive"] }
 # (no tables — tables are AT-233 / Step 12); raw HTML is ignored by the
 # renderer, not by the parser.
 pulldown-cmark = "0.13"
+# Canvas component 8 (prompt 024): CPU wire strokes. Same 0.3 line as the
+# engine fork (SPEC.md "Paint backend is CPU, not GPU"); no default features.
+vello_cpu = { version = "=0.3.0", default-features = false, features = ["std", "u8_pipeline"] }

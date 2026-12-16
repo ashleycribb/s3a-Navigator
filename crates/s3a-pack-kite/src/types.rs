@@ -1,3 +1,5 @@
+use crate::{LinkId, NodeId};
+
 /// `hit_test` result (§5.1). Pure: does not change handle state (DD-97).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hit {
@@ -6,6 +8,10 @@ pub enum Hit {
     Select { paper_id: String },
     Link { href: String },
     None,
+    Port { node: NodeId, port: String },
+    Wire { link: LinkId },
+    Node { node: NodeId },
+    Board,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

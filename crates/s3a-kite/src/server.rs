@@ -710,6 +710,9 @@ impl Host {
             Hit::Select { paper_id } => ("select", None, Some(paper_id), None),
             Hit::Link { href } => ("link", None, None, Some(href)),
             Hit::None => ("none", None, None, None),
+            Hit::Port { .. } | Hit::Wire { .. } | Hit::Node { .. } | Hit::Board => {
+                return err(500, "internal", "archive hit_test returned a board hit");
+            }
         };
         Response::json(
             200,

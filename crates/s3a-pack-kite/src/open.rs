@@ -9,11 +9,17 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::mem::ManuallyDrop;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::{Component, Path};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use s3a_core::{
@@ -29,6 +35,7 @@ use sha2::{Digest, Sha256};
 
 use crate::consent::{evaluate, ConsentEval, EvalInputs};
 use crate::context::Clock;
+#[cfg(unix)]
 use crate::front_matter::parse_front_matter_bytes;
 use crate::render::{cache_frame, last_frame, RenderFrame};
 use crate::report::KiteVerificationReport;
@@ -285,6 +292,7 @@ pub struct ScholarRoots {
 /// for kind detection. `paper_identity` is `Some(stem)` only with
 /// `scholar_roots: Some` + `shadowed_by_wiki` false + a qualifying dossier
 /// (see `compute_identity`); otherwise `None`.
+#[cfg(unix)]
 pub fn open_path(
     ctx: &KiteContext,
     fd: RawFd,
@@ -343,6 +351,7 @@ pub fn open_path(
 /// corpus root, and the front matter (read from the same fd bytes) is
 /// present, parseable UTF-8 YAML whose `source_id`, when present, equals
 /// the stem. No path I/O.
+#[cfg(unix)]
 fn compute_identity(
     canonical: &Path,
     scholar_roots: Option<&ScholarRoots>,
