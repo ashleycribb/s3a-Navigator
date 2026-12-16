@@ -1,0 +1,31 @@
+[package]
+name = "s3a-navigator-shell"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "S3A Navigator GPUI desktop shell (step 12, shell first): read-only viewer so anyone can open an .s3a file. Excluded from the workspace until it joins (DD-121 pattern)."
+publish = false
+
+[lib]
+name = "s3a_navigator_shell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "s3a-navigator"
+path = "src/main.rs"
+
+[features]
+default = []
+# Native GPUI window. Without this feature the binary prints the same
+# vault/tile listing as text (headless verification path).
+gpui-shell = ["dep:gpui", "dep:gpui_platform"]
+
+[dependencies]
+# Navigator descriptor wiring (Dec 15, 2026): pack tile-descriptor
+# listing. Path dependency inside this tree; named per standing rules.
+s3a-pack-kite = { path = "../s3a-pack-kite" }
+# NEW DEPENDENCIES (step 12, named per standing rules): GPUI, pinned
+# exactly because pre-1.0 releases may break API (design note Dec 15).
+# gpui_platform is GPUI's platform layer (application entry point).
+gpui = { version = "=0.3.0", optional = true }
+gpui_platform = { version = "=0.3.0", optional = true }

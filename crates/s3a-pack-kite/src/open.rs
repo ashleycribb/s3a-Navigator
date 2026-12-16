@@ -39,7 +39,10 @@ use crate::context::Clock;
 use crate::front_matter::parse_front_matter_bytes;
 use crate::render::{cache_frame, last_frame, RenderFrame};
 use crate::report::KiteVerificationReport;
-use crate::types::{EdgeDeviceInfo, EdgeHeaderInfo, FirstView, Floor, Hit, Kind, ManifestState};
+use crate::types::{
+    EdgeDeviceInfo, EdgeHeaderInfo, FirstView, Floor, Hit, Kind, ManifestState, TileDescriptor,
+    TileSealVerdict,
+};
 use crate::verify::{derive_verification, DerivedVerification};
 use crate::{KiteContext, KiteError};
 
@@ -876,6 +879,64 @@ pub fn close(_handle: Handle) -> Result<(), KiteError> {
     Ok(())
 }
 
+/// Public tile-descriptor listing for viewers/agents (Navigator,
+/// Dec 15, 2026): valid floors with type/record/size plus the seal
+/// verdict derivation actually reached. No rendering context or
+/// fonts required — this is a read-only listing over the same
+/// derivation `open` performs. Non-archive bytes are an error, not
+/// an empty listing, so callers can fall back honestly.
+pub fn tile_descriptors_for_bytes(
+    bytes: &[u8],
+    pinned_keys: &[[u8; 32]],
+) -> Result<Vec<TileDescriptor>, KiteError> {
+    if bytes.len() < 4 || bytes[..4] != S3A_MAGIC {
+        return Err(KiteError::new(
+            "not_archive",
+            "tile descriptors are not defined for non-archive bytes",
+        ));
+    }
+    let Some(header) = active_header(bytes) else {
+        return Err(KiteError::new(
+            "invalid_magic",
+            "S3A header cannot be opened",
+        ));
+    };
+    if header.version != 1 {
+        return Err(KiteError::new(
+            "unsupported_version",
+            format!("Unsupported file version: {}", header.version),
+        ));
+    }
+    if unsupported_banner(&header).is_some() || crate::packed::has_unknown_flags(&header) {
+        return Err(KiteError::new(
+            "unsupported",
+            "tile descriptors are not defined for an unsupported archive",
+        ));
+    }
+    if crate::packed::is_packed(&header) {
+        return Ok(crate::packed::packed_descriptors(bytes, &header));
+    }
+    let reader = MmapReader::from_bytes(bytes)
+        .map_err(|e| KiteError::new("invalid_magic", format!("MmapReader::from_bytes: {e}")))?;
+    let derived = derive_verification(bytes, &reader, pinned_keys);
+    let seal = match derived.report.seal_status.as_str() {
+        "sealed" => TileSealVerdict::Sealed,
+        "unsealed" => TileSealVerdict::Unsealed,
+        "seal_failed" => TileSealVerdict::SealFailed,
+        _ => TileSealVerdict::NotChecked,
+    };
+    Ok(build_floors(&reader, &derived.report)
+        .into_iter()
+        .map(|f| TileDescriptor {
+            index: f.index,
+            type_id: f.type_id,
+            record_count: f.record_count,
+            size_bytes: f.size_bytes,
+            seal,
+        })
+        .collect())
+}
+
 pub fn verification_report(handle: &Handle) -> Result<KiteVerificationReport, KiteError> {
     match handle.kind_enum() {
         Kind::Unsupported | Kind::Wiki | Kind::Html | Kind::Other => {
@@ -1104,7 +1165,7 @@ fn unsupported_handle(max_frame_pixels: u64, banner: String) -> Handle {
     }
 }
 
-fn active_header(bytes: &[u8]) -> Option<FileHeader> {
+pub(crate) fn active_header(bytes: &[u8]) -> Option<FileHeader> {
     if bytes.len() < FILE_HEADER_SLOT_B_OFFSET + FILE_HEADER_SLOT_SIZE {
         return None;
     }

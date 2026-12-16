@@ -6,6 +6,7 @@ members = [
 exclude = [
     "crates/s3a-kite",
     "crates/s3a-pack-kite",
+    "crates/s3a-navigator-shell",
     "kite-pack-tests",
     "kite-host-tests",
     "reader-pack-tests",
