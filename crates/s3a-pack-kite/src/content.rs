@@ -506,8 +506,9 @@ fn scholar_paper_fields(p: &ScholarPaperRecord) -> Fields {
 }
 
 /// Records from a packed-slots archive: walk slab slots, decode with
-/// the same payload decoders as legacy. Consent-withheld evaluation
-/// needs the engine reader and is not applied here (withheld_count 0).
+/// the same payload decoders as legacy, and apply the same DD-147
+/// consent-withheld evaluation over the walked tiles (hardening,
+/// Dec 16, 2026): withheld records excluded and counted.
 fn packed_records(
     bytes: &[u8],
     header: &s3a_core::FileHeader,
@@ -515,6 +516,7 @@ fn packed_records(
     limit: usize,
 ) -> Vec<TileContent> {
     let tiles = crate::packed::walk_packed(bytes, header);
+    let mark_withheld = crate::packed::packed_mark_withheld(bytes, header, &tiles);
     let v2_tiles: Vec<(u32, s3a_core::HyperTileHeader, Vec<u8>)> = tiles
         .iter()
         .map(|t| (t.index, t.header, t.payload.to_vec()))
@@ -534,11 +536,19 @@ fn packed_records(
             let idx = content.descriptor.index;
             match tiles.iter().find(|t| t.index == idx) {
                 Some(tile) => match decode_payload(idx, &tile.header, tile.payload, &v2_papers) {
-                    Ok(mut records) => {
-                        content.total_records = records.len() as u64;
-                        content.truncated = records.len() > limit;
-                        records.truncate(limit);
-                        content.records = records;
+                    Ok(records) => {
+                        let mut kept = Vec::new();
+                        for rec in records {
+                            if mark_withheld.contains(&(idx, rec.record_index)) {
+                                content.withheld_count += 1;
+                            } else {
+                                kept.push(rec);
+                            }
+                        }
+                        content.total_records = kept.len() as u64;
+                        content.truncated = kept.len() > limit;
+                        kept.truncate(limit);
+                        content.records = kept;
                     }
                     Err(why) => content.unreadable = Some(why),
                 },

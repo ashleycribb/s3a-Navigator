@@ -4,13 +4,41 @@
 //! stride each. Readers walk slots via each tile header's
 //! `payload_bytes`: slot = smallest class fitting 512 + payload.
 //! The pinned engine predates the flag and rejects it as unknown, so
-//! descriptors/records walk packed slots here. Seal verdicts are
-//! honest: `Sealed` only when the pinned verifier actually verifies,
-//! `NotChecked` when a seal trailer is present but this reader cannot
-//! verify the packed seal, `Unsealed` when no trailer exists.
+//! descriptors/records walk packed slots here.
+//!
+//! Seal verdicts (hardening, Dec 16, 2026): the seal is the pinned
+//! engine's v1/v2 trailer — a hash/CRC chain, no key or signature
+//! (s3a-engine `sealed.rs`). The pinned verifier assumes 128 KiB
+//! stride, so the same chain is verified here against packed slot
+//! offsets: v2 endcap CRC32C, index SHA-256, index `seal_hash`
+//! recomputation, seal-chain root rule, and every entry's offset /
+//! length / type / record count / payload SHA-256 against the
+//! walked tiles; v1 endcap CRC, footer CRC, and directory entries
+//! against the walked tiles (tile payloads covered by their header
+//! + data CRCs; the v1 directory xxh3 is not recomputed — no xxh3
+//! dependency — but the footer CRC covers the directory bytes).
+//! `Sealed` only when the whole chain verifies, `SealFailed` on any
+//! mismatch or tamper, `Unsealed` when no endcap magic exists.
+//! `NotChecked` is not produced on this path: every trailer shape
+//! the format defines is checked. Parity shards, when present, are
+//! not used to repair: a tile that does not verify as stored is
+//! `SealFailed`, never repaired into `Sealed`.
 
-use s3a_core::{FileHeader, HyperTileHeader, FILE_HEADER_SIZE, HYPER_TILE_HEADER_SIZE};
-use s3a_engine::{probe_seal_footer, verify_sealed_bytes};
+use std::collections::HashSet;
+
+use s3a_core::{
+    FileHeader, HyperTileHeader, SealedDirectoryEntry, SealedEndCap, SealedEndCapV2,
+    SealedIndexHeaderV2, SealedTileIndexEntry, FILE_HEADER_SIZE, HYPER_TILE_HEADER_SIZE,
+    SEALED_ENDCAP_MAGIC_V1, SEALED_ENDCAP_MAGIC_V2, SEALED_ENDCAP_SIZE,
+    SEALED_INDEX_ENTRY_SIZE_V2, SEALED_INDEX_HEADER_SIZE_V2, SEALED_INDEX_MAGIC_V2,
+};
+use s3a_engine::{
+    compute_endcap_crc32, compute_endcap_crc32_v2, compute_seal_hash_v2, verify_seal_chain,
+};
+use sha2::{Digest, Sha256};
+
+use crate::consent::{evaluate_tiles, ConsentTile};
+use crate::report::KiteVerificationReport;
 
 use crate::types::{TileDescriptor, TileSealVerdict};
 
@@ -106,20 +134,198 @@ pub(crate) fn walk_packed<'a>(bytes: &'a [u8], header: &FileHeader) -> Vec<Packe
     tiles
 }
 
-pub(crate) fn packed_seal_verdict(bytes: &[u8]) -> TileSealVerdict {
-    if verify_sealed_bytes(bytes).is_ok() {
-        TileSealVerdict::Sealed
-    } else if probe_seal_footer(bytes).has_endcap_magic {
-        // Trailer present but the pinned verifier cannot verify a
-        // packed seal: not checked, never sealed and never failed.
-        TileSealVerdict::NotChecked
+/// Seal verdict for a packed archive, verified against the walked
+/// packed tiles. See module docs for the chain checked.
+pub(crate) fn packed_seal_verdict(bytes: &[u8], header: &FileHeader) -> TileSealVerdict {
+    if bytes.len() < FILE_HEADER_SIZE + SEALED_ENDCAP_SIZE {
+        return TileSealVerdict::Unsealed;
+    }
+    let cap = &bytes[bytes.len() - SEALED_ENDCAP_SIZE..];
+    let tiles = walk_packed(bytes, header);
+    if cap[..8] == SEALED_ENDCAP_MAGIC_V2 {
+        if verify_packed_seal_v2(bytes, header, &tiles) {
+            TileSealVerdict::Sealed
+        } else {
+            TileSealVerdict::SealFailed
+        }
+    } else if cap[..8] == SEALED_ENDCAP_MAGIC_V1 {
+        if verify_packed_seal_v1(bytes, header, &tiles) {
+            TileSealVerdict::Sealed
+        } else {
+            TileSealVerdict::SealFailed
+        }
     } else {
         TileSealVerdict::Unsealed
     }
 }
 
+fn verify_packed_seal_v2(bytes: &[u8], header: &FileHeader, tiles: &[PackedTile]) -> bool {
+    let cap: SealedEndCapV2 =
+        bytemuck::pod_read_unaligned(&bytes[bytes.len() - SEALED_ENDCAP_SIZE..]);
+    if cap.endcap_crc32 != compute_endcap_crc32_v2(&cap) {
+        return false;
+    }
+    let (Ok(index_offset), Ok(index_len)) = (
+        usize::try_from(cap.index_offset),
+        usize::try_from(cap.index_len),
+    ) else {
+        return false;
+    };
+    let Some(index_end) = index_offset.checked_add(index_len) else {
+        return false;
+    };
+    if index_offset < FILE_HEADER_SIZE || index_end > bytes.len() - SEALED_ENDCAP_SIZE {
+        return false;
+    }
+    let index = &bytes[index_offset..index_end];
+    if <[u8; 32]>::from(Sha256::digest(index)) != cap.index_hash {
+        return false;
+    }
+    if index.len() < SEALED_INDEX_HEADER_SIZE_V2 {
+        return false;
+    }
+    let index_hdr: SealedIndexHeaderV2 =
+        bytemuck::pod_read_unaligned(&index[..SEALED_INDEX_HEADER_SIZE_V2]);
+    if index_hdr.magic != SEALED_INDEX_MAGIC_V2
+        || index_hdr.tile_count != header.tile_count
+        || index.len()
+            != SEALED_INDEX_HEADER_SIZE_V2
+                + index_hdr.tile_count as usize * SEALED_INDEX_ENTRY_SIZE_V2
+    {
+        return false;
+    }
+    let entries: Vec<SealedTileIndexEntry> = index[SEALED_INDEX_HEADER_SIZE_V2..]
+        .chunks_exact(SEALED_INDEX_ENTRY_SIZE_V2)
+        .map(bytemuck::pod_read_unaligned)
+        .collect();
+    if compute_seal_hash_v2(
+        &index_hdr.prev_seal_hash,
+        index_hdr.seal_generation,
+        index_hdr.tile_count,
+        index_hdr.file_uuid,
+        &entries,
+    ) != index_hdr.seal_hash
+        || verify_seal_chain(&[index_hdr]).is_err()
+    {
+        return false;
+    }
+    // Every committed tile must walk cleanly and match its entry.
+    // A walk that stops early (CRC failure, truncation) is a seal
+    // failure, not a shorter sealed archive.
+    if tiles.len() != entries.len() {
+        return false;
+    }
+    tiles.iter().zip(&entries).all(|(tile, entry)| {
+        entry.tile_index == tile.index
+            && entry.offset == tile.offset as u64
+            && entry.length == tile.slot_size as u64
+            && entry.type_id == tile.header.tile_type
+            && entry.record_count == tile.header.record_count
+            && entry.payload_hash == <[u8; 32]>::from(Sha256::digest(tile.payload))
+            && tile_uuid_matches(&tile.header, index_hdr.file_uuid)
+    })
+}
+
+fn verify_packed_seal_v1(bytes: &[u8], header: &FileHeader, tiles: &[PackedTile]) -> bool {
+    let cap: SealedEndCap =
+        bytemuck::pod_read_unaligned(&bytes[bytes.len() - SEALED_ENDCAP_SIZE..]);
+    if cap.endcap_crc32 != compute_endcap_crc32(&cap) || cap.tile_count != header.tile_count {
+        return false;
+    }
+    let (Ok(footer_offset), Ok(footer_len)) = (
+        usize::try_from(cap.footer_offset),
+        usize::try_from(cap.footer_length),
+    ) else {
+        return false;
+    };
+    let Some(footer_end) = footer_offset.checked_add(footer_len) else {
+        return false;
+    };
+    let dir_len = cap.tile_count as usize * std::mem::size_of::<SealedDirectoryEntry>();
+    if footer_offset < FILE_HEADER_SIZE
+        || footer_end > bytes.len() - SEALED_ENDCAP_SIZE
+        || footer_len < dir_len
+    {
+        return false;
+    }
+    let footer = &bytes[footer_offset..footer_end];
+    if crc32c::crc32c(footer) != cap.footer_crc32 || tiles.len() != cap.tile_count as usize {
+        return false;
+    }
+    let entries: Vec<SealedDirectoryEntry> = footer[..dir_len]
+        .chunks_exact(std::mem::size_of::<SealedDirectoryEntry>())
+        .map(bytemuck::pod_read_unaligned)
+        .collect();
+    tiles.iter().zip(&entries).all(|(tile, entry)| {
+        entry.tile_index == tile.index
+            && entry.tile_type == tile.header.tile_type
+            && entry.offset == tile.offset as u64
+            && entry.length == tile.slot_size as u64
+            && tile_uuid_matches(&tile.header, cap.file_uuid)
+    })
+}
+
+/// Engine rule: a legacy tile (layout <= 1, zero UUID) is exempt;
+/// otherwise the tile UUID must equal the seal's file UUID.
+fn tile_uuid_matches(hdr: &HyperTileHeader, file_uuid: [u64; 2]) -> bool {
+    if file_uuid == [0, 0] && hdr.file_uuid == [0, 0] {
+        return true;
+    }
+    let is_legacy = hdr.record_layout_version <= 1 && hdr.file_uuid == [0, 0];
+    is_legacy || hdr.file_uuid == file_uuid
+}
+
+/// Consent-withheld (tile, record) pairs on the packed path: the
+/// same DD-147 evaluation as legacy, over the walked packed tiles.
+/// A seal-failed archive is unauthenticated as a whole, matching
+/// the legacy report derivation; marks still restrict.
+pub(crate) fn packed_mark_withheld(
+    bytes: &[u8],
+    header: &FileHeader,
+    tiles: &[PackedTile],
+) -> HashSet<(u32, u32)> {
+    let seal = packed_seal_verdict(bytes, header);
+    let mut report = KiteVerificationReport::unsigned_unsealed();
+    report.seal_status = match seal {
+        TileSealVerdict::Sealed => "sealed",
+        TileSealVerdict::SealFailed => "seal_failed",
+        _ => "unsealed",
+    }
+    .into();
+    if seal == TileSealVerdict::SealFailed {
+        report.status = "quarantined".into();
+        report.quarantine_reason = Some("seal_trailer".into());
+    }
+    report.invalid_tile_indices = (tiles.len() as u32..header.tile_count).collect();
+    report.break_index = report.invalid_tile_indices.first().copied();
+    let consent_tiles: Vec<ConsentTile> = tiles
+        .iter()
+        .map(|t| ConsentTile {
+            index: t.index,
+            type_id: t.header.tile_type,
+            tile_id: t.header.tile_id,
+            record_count: t.header.record_count,
+            payload: t.payload,
+        })
+        .collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    evaluate_tiles(
+        &consent_tiles,
+        header.tile_count,
+        false,
+        &report,
+        None,
+        false,
+        now,
+    )
+    .mark_withheld
+}
+
 pub(crate) fn packed_descriptors(bytes: &[u8], header: &FileHeader) -> Vec<TileDescriptor> {
-    let seal = packed_seal_verdict(bytes);
+    let seal = packed_seal_verdict(bytes, header);
     walk_packed(bytes, header)
         .iter()
         .map(|t| t.descriptor(seal))
