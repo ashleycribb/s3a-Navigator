@@ -57,9 +57,11 @@ modes bypass the window in both).
 ## Honesty rules (non-negotiable)
 
 - **Seal state is stated, never assumed.** `sealed` only where the
-  engine verified it. `unverified` means a seal trailer may exist
-  but was not verified — say so; never upgrade it in your report.
-  Packed-slots archives currently report seal `unverified`.
+  hash/CRC seal chain actually verified (packed-slots archives
+  included — verified against packed offsets since Dec 16, 2026).
+  `seal failed` means a trailer exists and does not verify: report
+  tamper/corruption, never upgrade it. `unverified` means no
+  verdict was computed for that view — say so; never upgrade it.
 - **Suggestion is not authority.** Tile 20 judgments carry
   per-record `seal_state`: `suggestion` until a human gate seals
   them, then `sealed`. Report which you are quoting. Re-judging
@@ -69,9 +71,8 @@ modes bypass the window in both).
   corpus; abstract coverage out of total. Never report a count
   whose denominator you cannot name.
 - **Withheld means withheld.** Consent-withheld records are
-  excluded and counted, never read around. On the packed path
-  consent is not yet evaluated — the receipt warns; pass that
-  warning on.
+  excluded and counted, never read around — on legacy and
+  packed-slots archives alike. Withheld documents do not extract.
 - **Unreadable is an answer.** A tile that cannot be decoded
   returns a reason. Relay it. Do not guess contents from type IDs,
   filenames, or neighboring tiles.
