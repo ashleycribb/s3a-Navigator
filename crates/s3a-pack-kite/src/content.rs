@@ -14,8 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use s3a_core::TileType;
 use s3a_engine::MmapReader;
 use s3a_pack_scholar::records::{
-    AcademicPaperRecord, AgentRegistryRecord, AiTraceRecord, HumanLrsRecord,
-    ScholarNoteClaimRecord,
+    AcademicPaperRecord, AgentRegistryRecord, AiTraceRecord, HumanLrsRecord, ScholarNoteClaimRecord,
 };
 use s3a_pack_scholar::{
     ScholarPaperBlobHeader, ScholarPaperRecord, ScholarTileType, AGENT_FLAG_ACTIVE,
@@ -670,7 +669,10 @@ fn step_type_name(step_type: u32) -> &'static str {
 /// gate seals — the reader never upgrades it). Re-judging appends
 /// records; nothing here overwrites. Invalid judgment lines make
 /// the tile unreadable with the reason, never fabricated records.
-/// Navigator is read-only: no writer for judgments exists yet.
+/// The viewer is read-only; judgments enter only through the
+/// explicit import path (`import_judgments`), suggestion-grade
+/// unless the human gate seals with a named human — gate fields
+/// (`sealed_by`, `sealed_at_sec`) and `doi` ride along when present.
 fn decode_note_claims(data: &[u8]) -> Result<Vec<TileRecordContent>, String> {
     if let Ok(text) = std::str::from_utf8(data) {
         let mut lines = text.lines();
@@ -705,8 +707,8 @@ fn decode_note_claims(data: &[u8]) -> Result<Vec<TileRecordContent>, String> {
 }
 
 fn decode_judgment(record_index: u32, line: &str) -> Result<TileRecordContent, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| format!("judgment record {record_index} JSON invalid: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| format!("judgment record {record_index} JSON invalid: {e}"))?;
     let obj = v
         .as_object()
         .ok_or_else(|| format!("judgment record {record_index} is not a JSON object"))?;
@@ -752,22 +754,44 @@ fn decode_judgment(record_index: u32, line: &str) -> Result<TileRecordContent, S
             .ok_or_else(|| format!("judgment record {record_index} answer number unreadable"))?,
         _ => return Err(format!("judgment record {record_index} missing answer")),
     };
+    let mut fields = vec![
+        t("paper_identity", req_text("paper_identity")?),
+        t("question_id", req_text("question_id")?),
+        t("question_set_version", req_text("question_set_version")?),
+        ("answer".to_string(), answer),
+        (
+            "probability".to_string(),
+            RecordFieldValue::F64(probability),
+        ),
+        t("judge_model", req_text("judge_model")?),
+        t("judge_model_version", req_text("judge_model_version")?),
+        u("judged_at_sec", req_u64("judged_at_sec")?),
+        t("input_rung", input_rung),
+        u("input_tokens", req_u64("input_tokens")?),
+        u("output_tokens", req_u64("output_tokens")?),
+        t("seal_state", seal_state),
+    ];
+    // Optional provenance/gate fields, present only when stored.
+    if let Some(doi) = obj
+        .get("doi")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(t("doi", doi.to_string()));
+    }
+    if let Some(by) = obj
+        .get("sealed_by")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(t("sealed_by", by.to_string()));
+    }
+    if let Some(at) = obj.get("sealed_at_sec").and_then(|x| x.as_u64()) {
+        fields.push(u("sealed_at_sec", at));
+    }
     Ok(TileRecordContent {
         record_index,
         kind: "litmus_judgment",
-        fields: vec![
-            t("paper_identity", req_text("paper_identity")?),
-            t("question_id", req_text("question_id")?),
-            t("question_set_version", req_text("question_set_version")?),
-            ("answer".to_string(), answer),
-            ("probability".to_string(), RecordFieldValue::F64(probability)),
-            t("judge_model", req_text("judge_model")?),
-            t("judge_model_version", req_text("judge_model_version")?),
-            u("judged_at_sec", req_u64("judged_at_sec")?),
-            t("input_rung", input_rung),
-            u("input_tokens", req_u64("input_tokens")?),
-            u("output_tokens", req_u64("output_tokens")?),
-            t("seal_state", seal_state),
-        ],
+        fields,
     })
 }

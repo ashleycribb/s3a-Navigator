@@ -1,8 +1,11 @@
 //! S3A Navigator shell view model (step 12, GPUI shell first).
 //!
 //! Headless logic lives here so it is testable without a window; the
-//! GPUI binary renders exactly this model. Read-only by design: no
-//! sealing, no editing, no ranking, no network.
+//! GPUI binary renders exactly this model. The viewer is read-only
+//! by design: no sealing, no editing, no ranking, no network. The
+//! one write path is the separate explicit `--import-judgments`
+//! mode (Dec 16, 2026), which writes a NEW archive and imports
+//! suggestion-grade unless the human gate seals.
 
 use std::path::PathBuf;
 
@@ -430,8 +433,30 @@ pub struct CliArgs {
     /// clean -> interpret stages as JSON (implies JSON).
     pub corpus: bool,
     /// Extract output path (`--out`); `-` = bytes to stdout,
-    /// receipt JSON to stderr.
+    /// receipt JSON to stderr. With `--import-judgments`, the NEW
+    /// archive path (required, never `-`, never the input).
     pub out: Option<String>,
+    /// Registry-to-Tile-20 judgment import mode
+    /// (`--import-judgments registry.jsonl --into archive.s3a
+    /// --out new.s3a`): a separate explicit write path, clearly
+    /// not the read-only viewer.
+    pub import: Option<ImportJudgmentsCli>,
+}
+
+/// `--import-judgments` options. Suggestion by default; `seal`
+/// requires a named human in `sealed_by` (the gate is never
+/// anonymous). `judged_at_sec` is the caller-asserted judged-at
+/// for registry records that do not carry one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportJudgmentsCli {
+    pub registry_path: String,
+    pub seal: bool,
+    pub sealed_by: Option<String>,
+    pub sealed_at_sec: Option<u64>,
+    pub judged_at_sec: Option<u64>,
+    pub judge_model: String,
+    pub judge_model_version: String,
+    pub input_rung: String,
 }
 
 impl CliArgs {
@@ -461,6 +486,15 @@ where
     let mut extract: Option<ExtractSelector> = None;
     let mut corpus = false;
     let mut out: Option<String> = None;
+    let mut import_registry: Option<String> = None;
+    let mut into: Option<String> = None;
+    let mut seal = false;
+    let mut sealed_by: Option<String> = None;
+    let mut sealed_at_sec: Option<u64> = None;
+    let mut judged_at_sec: Option<u64> = None;
+    let mut judge_model = "gemini-decision-1".to_string();
+    let mut judge_model_version = "unknown".to_string();
+    let mut input_rung = "abstract".to_string();
     let mut paths: Vec<String> = Vec::new();
     let mut iter = args.into_iter().map(|s| s.as_ref().to_string()).peekable();
     let parse_u32 = |flag: &str, value: &str| -> Result<u32, String> {
@@ -501,6 +535,31 @@ where
             "--out" => {
                 out = Some(value("--out")?);
             }
+            "--import-judgments" => {
+                import_registry = Some(value("--import-judgments")?);
+            }
+            "--into" => {
+                into = Some(value("--into")?);
+            }
+            "--seal" => seal = true,
+            "--sealed-by" => {
+                sealed_by = Some(value("--sealed-by")?);
+            }
+            "--sealed-at-sec" => {
+                sealed_at_sec = Some(parse_u32("--sealed-at-sec", &value("--sealed-at-sec")?)? as u64);
+            }
+            "--judged-at-sec" => {
+                judged_at_sec = Some(parse_u32("--judged-at-sec", &value("--judged-at-sec")?)? as u64);
+            }
+            "--judge-model" => {
+                judge_model = value("--judge-model")?;
+            }
+            "--judge-model-version" => {
+                judge_model_version = value("--judge-model-version")?;
+            }
+            "--input-rung" => {
+                input_rung = value("--input-rung")?;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag: {other}"));
             }
@@ -519,16 +578,67 @@ where
     if extract.is_some() && records {
         return Err("--extract cannot be combined with records mode".to_string());
     }
-    if extract.is_some() && out.is_none() {
-        return Err("--extract requires --out <path> (or --out - for stdout)".to_string());
-    }
-    if extract.is_none() && out.is_some() {
-        return Err("--out is only valid with --extract".to_string());
+    let import = import_registry.map(|registry_path| ImportJudgmentsCli {
+        registry_path,
+        seal,
+        sealed_by: sealed_by.clone(),
+        sealed_at_sec,
+        judged_at_sec,
+        judge_model: judge_model.clone(),
+        judge_model_version: judge_model_version.clone(),
+        input_rung: input_rung.clone(),
+    });
+    if let Some(import) = &import {
+        if records || corpus || extract.is_some() {
+            return Err(
+                "--import-judgments cannot be combined with viewer modes".to_string(),
+            );
+        }
+        match &out {
+            None => {
+                return Err(
+                    "--import-judgments requires --out <new.s3a> (never in place)".to_string(),
+                )
+            }
+            Some(o) if o == "-" => {
+                return Err("--import-judgments --out must be a new archive path, not -".to_string())
+            }
+            _ => {}
+        }
+        if import.seal
+            && import
+                .sealed_by
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
+            return Err("--seal requires --sealed-by <named human>".to_string());
+        }
+        if let Some(into_path) = &into {
+            if paths.is_empty() {
+                paths.push(into_path.clone());
+            } else if paths.len() == 1 && &paths[0] != into_path {
+                return Err("--into and the positional archive path disagree".to_string());
+            }
+        }
+        if out.as_deref() == paths.first().map(|s| s.as_str()) {
+            return Err("--out must differ from the input archive (never in place)".to_string());
+        }
+    } else {
+        if into.is_some() || seal || sealed_by.is_some() {
+            return Err("--into/--seal/--sealed-by are only valid with --import-judgments".to_string());
+        }
+        if extract.is_some() && out.is_none() {
+            return Err("--extract requires --out <path> (or --out - for stdout)".to_string());
+        }
+        if extract.is_none() && out.is_some() {
+            return Err("--out is only valid with --extract or --import-judgments".to_string());
+        }
     }
     match paths.len() {
         1 => Ok(CliArgs {
             path: parse_args(paths)?,
-            json: json || records || corpus,
+            json: json || records || corpus || import.is_some(),
             records,
             tile,
             tile_type,
@@ -536,9 +646,10 @@ where
             extract,
             corpus,
             out,
+            import,
         }),
         _ => Err(
-            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N]  [--corpus] [--extract index:N|type:N|key:KEY --out PATH] <file.s3a>"
+            "usage: s3a-navigator [--json] [--records] [--tile N | --type N] [--limit N] [--corpus] [--extract index:N|type:N|key:KEY --out PATH] <file.s3a> | s3a-navigator --import-judgments registry.jsonl --into archive.s3a --out new.s3a [--seal --sealed-by NAME]"
                 .to_string(),
         ),
     }
@@ -1354,6 +1465,133 @@ impl ExtractReceipt {
             out.push_str("  ],\n");
         }
         out.push_str(&format!("  \"warnings\": {},\n", list(&self.warnings)));
+        out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Agent import receipt schema. Bump on breaking shape change.
+pub const IMPORT_SCHEMA: &str = "s3a-navigator-import-judgments";
+pub const IMPORT_SCHEMA_VERSION: u32 = 1;
+
+/// JSON receipt for one registry-to-Tile-20 judgment import: what
+/// was imported, skipped as duplicate, or reported unmappable, and
+/// the seal state imported judgments carry (`suggestion` unless
+/// the explicit gate seal). The new archive bytes go to `--out`,
+/// never into the receipt; the input archive is never mutated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportJudgmentsReceipt {
+    pub path: String,
+    pub registry_path: String,
+    pub output: Option<String>,
+    pub registry_records: usize,
+    pub superseded_snapshots: usize,
+    pub imported: usize,
+    pub duplicates_skipped: usize,
+    pub existing_judgments: usize,
+    pub tiles_appended: usize,
+    pub seal_state: &'static str,
+    pub sealed_by: Option<String>,
+    pub unmappable: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Import registry judgments into a copy of the archive via the
+/// pack import path, returning the receipt and (on success) the
+/// NEW archive bytes. Failure is an error in the receipt with no
+/// bytes, never a partial archive.
+pub fn import_judgments_report(
+    path: &str,
+    bytes: &[u8],
+    registry_jsonl: &str,
+    output: Option<&str>,
+    cli: &ImportJudgmentsCli,
+) -> (ImportJudgmentsReceipt, Option<Vec<u8>>) {
+    let mut receipt = ImportJudgmentsReceipt {
+        path: path.to_string(),
+        registry_path: cli.registry_path.clone(),
+        output: output.map(|s| s.to_string()),
+        registry_records: 0,
+        superseded_snapshots: 0,
+        imported: 0,
+        duplicates_skipped: 0,
+        existing_judgments: 0,
+        tiles_appended: 0,
+        seal_state: if cli.seal { "sealed" } else { "suggestion" },
+        sealed_by: if cli.seal { cli.sealed_by.clone() } else { None },
+        unmappable: Vec::new(),
+        errors: Vec::new(),
+    };
+    let options = s3a_pack_kite::ImportJudgmentsOptions {
+        seal: cli.seal,
+        sealed_by: cli.sealed_by.clone(),
+        sealed_at_sec: cli.sealed_at_sec,
+        judged_at_sec: cli.judged_at_sec,
+        judge_model: cli.judge_model.clone(),
+        judge_model_version: cli.judge_model_version.clone(),
+        input_rung: cli.input_rung.clone(),
+    };
+    match s3a_pack_kite::import_judgments_for_bytes(bytes, registry_jsonl, &options) {
+        Ok((out, pack_receipt)) => {
+            receipt.registry_records = pack_receipt.registry_records;
+            receipt.superseded_snapshots = pack_receipt.superseded_snapshots;
+            receipt.imported = pack_receipt.imported;
+            receipt.duplicates_skipped = pack_receipt.duplicates_skipped;
+            receipt.existing_judgments = pack_receipt.existing_judgments;
+            receipt.tiles_appended = pack_receipt.tiles_appended;
+            receipt.unmappable = pack_receipt.unmappable;
+            (receipt, Some(out))
+        }
+        Err(e) => {
+            receipt.errors.push(format!("{}: {}", e.code(), e.message()));
+            (receipt, None)
+        }
+    }
+}
+
+impl ImportJudgmentsReceipt {
+    /// Stable JSON rendering (hand-rolled: zero new dependencies).
+    pub fn to_json(&self) -> String {
+        let opt_str = |v: &Option<String>| match v {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_string(),
+        };
+        let list = |items: &[String]| -> String {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema\": \"{IMPORT_SCHEMA}\",\n"));
+        out.push_str(&format!("  \"schema_version\": {IMPORT_SCHEMA_VERSION},\n"));
+        out.push_str(&format!("  \"path\": \"{}\",\n", json_escape(&self.path)));
+        out.push_str(&format!(
+            "  \"registry_path\": \"{}\",\n",
+            json_escape(&self.registry_path)
+        ));
+        out.push_str(&format!("  \"output\": {},\n", opt_str(&self.output)));
+        out.push_str(&format!("  \"registry_records\": {},\n", self.registry_records));
+        out.push_str(&format!(
+            "  \"superseded_snapshots\": {},\n",
+            self.superseded_snapshots
+        ));
+        out.push_str(&format!("  \"imported\": {},\n", self.imported));
+        out.push_str(&format!(
+            "  \"duplicates_skipped\": {},\n",
+            self.duplicates_skipped
+        ));
+        out.push_str(&format!(
+            "  \"existing_judgments\": {},\n",
+            self.existing_judgments
+        ));
+        out.push_str(&format!("  \"tiles_appended\": {},\n", self.tiles_appended));
+        out.push_str(&format!("  \"seal_state\": \"{}\",\n", self.seal_state));
+        out.push_str(&format!("  \"sealed_by\": {},\n", opt_str(&self.sealed_by)));
+        out.push_str(&format!("  \"unmappable\": {},\n", list(&self.unmappable)));
         out.push_str(&format!("  \"errors\": {}\n", list(&self.errors)));
         out.push_str("}\n");
         out

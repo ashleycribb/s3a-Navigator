@@ -16,6 +16,7 @@ mod error;
 mod extract;
 mod front_matter;
 mod graph;
+mod import_judgments;
 mod open;
 mod packed;
 mod page;
@@ -45,6 +46,9 @@ pub use graph::{
     Graph, GraphNode, KindRegistry, Link, LinkId, NodeId, NodeKind, PortArity, PortDecl,
     PortDirection, PortPresence, Position,
 };
+pub use import_judgments::{
+    import_judgments_for_bytes, ImportJudgmentsOptions, ImportJudgmentsReceipt,
+};
 #[cfg(unix)]
 pub use open::open_path;
 pub use open::{
@@ -54,8 +58,8 @@ pub use open::{
 pub use page::render_page;
 pub use port::{port_compatible, PortSubtypes, PortType, SubtypeDecl};
 pub use render::{
-    render_floor_detail, render_floor_transition, render_manifest, render_warehouse,
-    RenderFrame, SemanticNode, TextRun, PAINT_BACKGROUND,
+    render_floor_detail, render_floor_transition, render_manifest, render_warehouse, RenderFrame,
+    SemanticNode, TextRun, PAINT_BACKGROUND,
 };
 pub use report::KiteVerificationReport;
 pub use types::{

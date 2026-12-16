@@ -7,9 +7,10 @@ description: Open, inspect, read, and selectively unpack .s3a archives (S3A — 
 
 An `.s3a` file is a sealed, tile-structured archive. Humans and AI
 agents read the same record with the same provenance. Navigator is
-the viewer; its headless modes are the agent surface. Navigator is
-read-only: it never seals, edits, or publishes. Sealing is a human
-gate act, never an agent act.
+the viewer; its headless modes are the agent surface. The viewer
+is read-only: it never seals, edits, or publishes. The one write
+path is the separate explicit `--import-judgments` mode below.
+Sealing is a human gate act, never an agent act.
 
 ## The four modes
 
@@ -54,6 +55,17 @@ modes bypass the window in both).
    to stdout, receipt to stderr. Never extract the whole archive
    when one slab answers the question.
 
+5. **Import judgments — the one write path, explicit only.**
+   `s3a-navigator --import-judgments registry.jsonl --into corpus.s3a --out corpus-judged.s3a`
+   Appends Litmus registry judgments as Tile 20 records in a NEW
+   archive; the input is never mutated. Imported judgments are
+   `suggestion` ALWAYS, even if the registry says sealed. Only a
+   human invoking `--seal --sealed-by <named human>` gates them.
+   An agent must never add `--seal` on its own. Duplicates are
+   skipped and counted; unmappable records are reported in the
+   receipt. Dateless registry records need `--judged-at-sec`
+   asserted by the caller.
+
 ## Honesty rules (non-negotiable)
 
 - **Seal state is stated, never assumed.** `sealed` only where the
@@ -96,5 +108,7 @@ modes bypass the window in both).
 3. Report with provenance and denominators. Flag every
    `unverified`, `suggestion`, withheld, and unreadable item your
    answer depends on.
-4. If the task needs writing, sealing, or publishing: stop. That
-   is the human gate. Prepare the suggestion; the human seals.
+4. If the task needs sealing or publishing: stop. That is the
+   human gate. Importing judgments as suggestions is allowed only
+   when explicitly asked; `--seal` is the human's invocation,
+   never the agent's.

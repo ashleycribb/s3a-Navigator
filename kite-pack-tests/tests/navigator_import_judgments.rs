@@ -96,18 +96,32 @@ fn import_defaults_to_suggestion_and_appends() {
     let (out, receipt) =
         import_judgments_for_bytes(&base, &registry_jsonl(), &options()).expect("import");
     assert_eq!(base, base_copy, "input archive bytes never mutated");
-    assert_eq!(receipt.registry_records, 3, "last snapshot per registry_id wins");
+    assert_eq!(
+        receipt.registry_records, 3,
+        "last snapshot per registry_id wins"
+    );
     assert_eq!(receipt.superseded_snapshots, 1);
     assert_eq!(receipt.imported, 2, "q_trust + method from SRC-0002");
     assert_eq!(receipt.duplicates_skipped, 0);
-    assert_eq!(receipt.unmappable.len(), 2, "no-answers + no-date reported: {:?}", receipt.unmappable);
+    assert_eq!(
+        receipt.unmappable.len(),
+        2,
+        "no-answers + no-date reported: {:?}",
+        receipt.unmappable
+    );
     assert!(!receipt.sealed_at_gate);
 
     let recs = judgment_records(&out);
     assert_eq!(recs.len(), 3, "existing judgment preserved + 2 appended");
     // Existing sealed judgment untouched, gate fields readable.
-    assert_eq!(field(&recs[0], "seal_state"), &RecordFieldValue::Text("sealed".into()));
-    assert_eq!(field(&recs[0], "sealed_by"), &RecordFieldValue::Text("Ashley Cribb".into()));
+    assert_eq!(
+        field(&recs[0], "seal_state"),
+        &RecordFieldValue::Text("sealed".into())
+    );
+    assert_eq!(
+        field(&recs[0], "sealed_by"),
+        &RecordFieldValue::Text("Ashley Cribb".into())
+    );
     // Imported: suggestion ALWAYS, even though registry said sealed.
     for rec in &recs[1..] {
         assert_eq!(
@@ -115,21 +129,53 @@ fn import_defaults_to_suggestion_and_appends() {
             &RecordFieldValue::Text("suggestion".into()),
             "import never auto-seals"
         );
-        assert_eq!(field(rec, "paper_identity"), &RecordFieldValue::Text("SRC-0002".into()));
-        assert_eq!(field(rec, "question_set_version"), &RecordFieldValue::Text("fp-v4".into()));
-        assert_eq!(field(rec, "judged_at_sec"), &RecordFieldValue::U64(1_700_000_400));
-        assert_eq!(field(rec, "input_rung"), &RecordFieldValue::Text("abstract".into()));
+        assert_eq!(
+            field(rec, "paper_identity"),
+            &RecordFieldValue::Text("SRC-0002".into())
+        );
+        assert_eq!(
+            field(rec, "question_set_version"),
+            &RecordFieldValue::Text("fp-v4".into())
+        );
+        assert_eq!(
+            field(rec, "judged_at_sec"),
+            &RecordFieldValue::U64(1_700_000_400)
+        );
+        assert_eq!(
+            field(rec, "input_rung"),
+            &RecordFieldValue::Text("abstract".into())
+        );
     }
-    let trust = recs.iter().find(|r| field(r, "question_id") == &RecordFieldValue::Text("q_trust".into()) && field(r, "paper_identity") == &RecordFieldValue::Text("SRC-0002".into())).expect("q_trust");
+    let trust = recs
+        .iter()
+        .find(|r| {
+            field(r, "question_id") == &RecordFieldValue::Text("q_trust".into())
+                && field(r, "paper_identity") == &RecordFieldValue::Text("SRC-0002".into())
+        })
+        .expect("q_trust");
     assert_eq!(field(trust, "answer"), &RecordFieldValue::Bool(true));
     assert_eq!(field(trust, "probability"), &RecordFieldValue::F64(0.83));
-    assert_eq!(field(trust, "input_tokens"), &RecordFieldValue::U64(1700));
+    // Registry usage is per judging call, not per question: the call
+    // total rides on the first judgment only, so Interpret token
+    // totals never double-count. (Test change after fail-first:
+    // originally asserted the total on every judgment — that would
+    // overcount cost by the number of questions.)
+    let imported_tokens: u64 = recs[1..]
+        .iter()
+        .map(|r| match field(r, "input_tokens") {
+            RecordFieldValue::U64(n) => *n,
+            other => panic!("input_tokens not u64: {other:?}"),
+        })
+        .sum();
+    assert_eq!(imported_tokens, 1700, "call total counted exactly once");
     assert_eq!(field(trust, "output_tokens"), &RecordFieldValue::U64(0));
 
     // Output archive seal chain verifies.
     let descriptors = tile_descriptors_for_bytes(&out, &[]).expect("descriptors");
     assert!(
-        descriptors.iter().all(|d| d.seal == TileSealVerdict::Sealed),
+        descriptors
+            .iter()
+            .all(|d| d.seal == TileSealVerdict::Sealed),
         "new archive sealed: {descriptors:?}"
     );
 }
@@ -137,12 +183,20 @@ fn import_defaults_to_suggestion_and_appends() {
 #[test]
 fn reimport_dedupes_and_seal_requires_named_human() {
     let base = base_archive();
-    let (out, _) = import_judgments_for_bytes(&base, &registry_jsonl(), &options()).expect("import");
+    let (out, _) =
+        import_judgments_for_bytes(&base, &registry_jsonl(), &options()).expect("import");
     let (out2, receipt2) =
         import_judgments_for_bytes(&out, &registry_jsonl(), &options()).expect("reimport");
     assert_eq!(receipt2.imported, 0);
-    assert_eq!(receipt2.duplicates_skipped, 2, "same paper+question+version+judged_at skipped");
-    assert_eq!(judgment_records(&out2).len(), 3, "nothing overwritten or duplicated");
+    assert_eq!(
+        receipt2.duplicates_skipped, 2,
+        "same paper+question+version+judged_at skipped"
+    );
+    assert_eq!(
+        judgment_records(&out2).len(),
+        3,
+        "nothing overwritten or duplicated"
+    );
 
     // --seal without a named human is an error, never a silent seal.
     let mut bad = options();
@@ -159,9 +213,18 @@ fn reimport_dedupes_and_seal_requires_named_human() {
     assert!(receipt.sealed_at_gate);
     let recs = judgment_records(&sealed_out);
     for rec in &recs[1..] {
-        assert_eq!(field(rec, "seal_state"), &RecordFieldValue::Text("sealed".into()));
-        assert_eq!(field(rec, "sealed_by"), &RecordFieldValue::Text("Ashley Cribb".into()));
-        assert_eq!(field(rec, "sealed_at_sec"), &RecordFieldValue::U64(1_700_001_000));
+        assert_eq!(
+            field(rec, "seal_state"),
+            &RecordFieldValue::Text("sealed".into())
+        );
+        assert_eq!(
+            field(rec, "sealed_by"),
+            &RecordFieldValue::Text("Ashley Cribb".into())
+        );
+        assert_eq!(
+            field(rec, "sealed_at_sec"),
+            &RecordFieldValue::U64(1_700_001_000)
+        );
     }
 }
 
@@ -172,7 +235,10 @@ fn judged_at_flag_rescues_dateless_records() {
     opts.judged_at_sec = Some(1_700_000_600);
     let (out, receipt) =
         import_judgments_for_bytes(&base, &registry_jsonl(), &opts).expect("import");
-    assert_eq!(receipt.imported, 3, "SRC-0004 mappable with explicit judged_at");
+    assert_eq!(
+        receipt.imported, 3,
+        "SRC-0004 mappable with explicit judged_at"
+    );
     assert_eq!(receipt.unmappable.len(), 1);
     assert_eq!(judgment_records(&out).len(), 4);
 }

@@ -35,23 +35,47 @@ fn import_cli_parsing_and_gate_rules() {
     assert!(parse_cli_args(["--import-judgments", "r.jsonl", "--into", "a.s3a"]).is_err());
     // --out - is not a new archive file.
     assert!(parse_cli_args([
-        "--import-judgments", "r.jsonl", "--into", "a.s3a", "--out", "-",
+        "--import-judgments",
+        "r.jsonl",
+        "--into",
+        "a.s3a",
+        "--out",
+        "-",
     ])
     .is_err());
     // --seal without a named human is refused at parse time.
     assert!(parse_cli_args([
-        "--import-judgments", "r.jsonl", "--into", "a.s3a", "--out", "b.s3a", "--seal",
+        "--import-judgments",
+        "r.jsonl",
+        "--into",
+        "a.s3a",
+        "--out",
+        "b.s3a",
+        "--seal",
     ])
     .is_err());
     let gate = parse_cli_args([
-        "--import-judgments", "r.jsonl", "--into", "a.s3a", "--out", "b.s3a",
-        "--seal", "--sealed-by", "Ashley Cribb",
+        "--import-judgments",
+        "r.jsonl",
+        "--into",
+        "a.s3a",
+        "--out",
+        "b.s3a",
+        "--seal",
+        "--sealed-by",
+        "Ashley Cribb",
     ])
     .expect("gate args");
     assert!(gate.import.expect("import").seal);
     // Import does not combine with viewer modes.
     assert!(parse_cli_args([
-        "--import-judgments", "r.jsonl", "--into", "a.s3a", "--out", "b.s3a", "--corpus",
+        "--import-judgments",
+        "r.jsonl",
+        "--into",
+        "a.s3a",
+        "--out",
+        "b.s3a",
+        "--corpus",
     ])
     .is_err());
 }
@@ -79,8 +103,14 @@ fn import_report_round_trips_into_corpus_interpret() {
     assert!(receipt.errors.is_empty(), "errors: {:?}", receipt.errors);
     assert_eq!(receipt.imported, 1);
     let json = receipt.to_json();
-    assert!(json.contains("\"schema\": \"s3a-navigator-import-judgments\""), "{json}");
-    assert!(json.contains("\"seal_state\": \"suggestion\""), "never auto-seal: {json}");
+    assert!(
+        json.contains("\"schema\": \"s3a-navigator-import-judgments\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"seal_state\": \"suggestion\""),
+        "never auto-seal: {json}"
+    );
     let out = out.expect("new archive bytes");
     // The new archive reads back through the viewer modes.
     let records = s3a_navigator_shell::records_report_with_source(
