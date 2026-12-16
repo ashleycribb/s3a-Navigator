@@ -124,9 +124,19 @@ back-to-back at slab size classes (4–128 KiB) instead of one
 pack walks packed slots itself for descriptors and records; the
 manifest lists every engine tile and states trailing bytes as
 "seal trailer or torn tail" instead of mislabeling them torn.
-Seal verdicts stay honest: a packed seal trailer this reader
-cannot verify reports `unverified` (NotChecked), never sealed;
-no trailer reports `unsealed`. Unknown header flag bits beyond
+Seal verdicts are verified, not assumed (hardening, Dec 16, 2026):
+the seal trailer is a hash/CRC chain with no key or signature
+(v2: endcap CRC32C, index SHA-256, index `seal_hash`, per-tile
+payload SHA-256; v1: endcap + footer CRC and directory), and the
+pack verifies that chain against packed slot offsets — the pinned
+engine verifier assumes 128 KiB stride. `sealed` only when the
+whole chain verifies; any mismatch or tamper reports
+`seal failed`; no trailer reports `unsealed`. `unverified`
+(NotChecked) is no longer produced for packed archives. Parity
+shards never repair a tile into `sealed`. Consent-withheld
+records are evaluated on the packed path with the same rule as
+legacy: excluded and counted in records/corpus, and withheld
+documents do not extract. Unknown header flag bits beyond
 0x007f are still rejected.
 
 ## Tape-catalog selective unpack (`--extract`, Dec 15, 2026 iteration)

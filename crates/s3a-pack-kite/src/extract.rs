@@ -7,9 +7,9 @@
 //! verify against the chunk manifest's SHA-256 and total_bytes; a
 //! mismatch is reported honestly (`hash_verified: Some(false)`),
 //! never smoothed over. Read-only on the archive. Consent-withheld
-//! document records are not extracted on the legacy path (matching
-//! records mode); the packed path does not evaluate consent yet and
-//! says so in warnings.
+//! document records are not extracted on either path (matching
+//! records mode); the packed path evaluates the same DD-147 rule
+//! over the walked packed tiles (hardening, Dec 16, 2026).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -154,7 +154,7 @@ fn combine_seals(seals: impl Iterator<Item = TileSealVerdict>) -> TileSealVerdic
 }
 
 /// Valid tiles with slab offsets/payloads, plus the consent-withheld
-/// set (legacy path; empty on packed, with a warning).
+/// set (same DD-147 evaluation on legacy and packed paths).
 fn gather_tiles(
     bytes: &[u8],
     pinned_keys: &[[u8; 32]],
@@ -163,9 +163,10 @@ fn gather_tiles(
 ) -> Result<(Vec<RawTile>, HashSet<(u32, u32)>), KiteError> {
     if let Some(header) = active_header(bytes) {
         if crate::packed::is_packed(&header) {
-            warnings.push("consent-withheld evaluation not applied on the packed path".to_string());
-            let seal = crate::packed::packed_seal_verdict(bytes);
-            let tiles = crate::packed::walk_packed(bytes, &header)
+            let seal = crate::packed::packed_seal_verdict(bytes, &header);
+            let walked = crate::packed::walk_packed(bytes, &header);
+            let withheld = crate::packed::packed_mark_withheld(bytes, &header, &walked);
+            let tiles = walked
                 .into_iter()
                 .map(|t| RawTile {
                     index: t.index,
@@ -176,7 +177,7 @@ fn gather_tiles(
                     seal,
                 })
                 .collect();
-            return Ok((tiles, HashSet::new()));
+            return Ok((tiles, withheld));
         }
     }
     let reader = MmapReader::from_bytes(bytes)

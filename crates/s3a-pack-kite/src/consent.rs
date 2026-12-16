@@ -98,14 +98,69 @@ pub struct EvalInputs<'a> {
     pub now: i64,
 }
 
+/// One parseable tile as the consent evaluator sees it, from either
+/// the engine reader (legacy/Edge) or the packed-slots walk. Payload
+/// is exactly `payload_bytes` long.
+pub(crate) struct ConsentTile<'a> {
+    pub index: u32,
+    pub type_id: u32,
+    /// Hyper-tile `tile_id` for mark matching; 0 on Edge.
+    pub tile_id: u64,
+    pub record_count: u32,
+    pub payload: &'a [u8],
+}
+
 /// Evaluate the DD-147 table for one render. `now` is Unix UTC seconds.
 pub fn evaluate(inputs: &EvalInputs) -> ConsentEval {
     let reader = inputs.reader;
-    let report = inputs.report;
     let is_edge = reader.is_edge_archive();
+    let mut tiles: Vec<ConsentTile> = Vec::new();
+    for idx in 0..reader.tile_count() {
+        if is_edge {
+            if let Ok((header, payload)) = reader.try_get_edge_tile_unverified(idx as usize) {
+                tiles.push(ConsentTile {
+                    index: idx,
+                    type_id: header.type_id as u32,
+                    tile_id: 0,
+                    record_count: header.record_count,
+                    payload,
+                });
+            }
+        } else if let Ok((header, payload)) = reader.try_get_tile_unverified(idx as usize) {
+            tiles.push(ConsentTile {
+                index: idx,
+                type_id: header.tile_type,
+                tile_id: header.tile_id,
+                record_count: header.record_count,
+                payload,
+            });
+        }
+    }
+    evaluate_tiles(
+        &tiles,
+        reader.tile_count(),
+        is_edge,
+        inputs.report,
+        inputs.highest_authentic,
+        inputs.has_seal_records,
+        inputs.now,
+    )
+}
+
+/// The DD-147 evaluation over an explicit tile list — the packed
+/// path supplies walked packed tiles and a report derived from the
+/// packed seal verdict, and gets exactly the legacy rule.
+pub(crate) fn evaluate_tiles(
+    tiles: &[ConsentTile],
+    tiles_total: u32,
+    is_edge: bool,
+    report: &KiteVerificationReport,
+    highest_authentic: Option<u32>,
+    has_seal_records: bool,
+    now: i64,
+) -> ConsentEval {
     let unauth = unauthenticated_as_a_whole(report, !is_edge);
     let invalid: HashSet<u32> = report.invalid_tile_indices.iter().copied().collect();
-    let tiles_total = reader.tile_count();
     let valid_floors: Vec<u32> = (0..tiles_total).filter(|i| !invalid.contains(i)).collect();
     let has_valid_floors = !valid_floors.is_empty();
 
@@ -115,8 +170,8 @@ pub fn evaluate(inputs: &EvalInputs) -> ConsentEval {
         if invalid.contains(&idx) || unauth {
             return false;
         }
-        if is_edge && inputs.has_seal_records {
-            match inputs.highest_authentic {
+        if is_edge && has_seal_records {
+            match highest_authentic {
                 Some(h) => idx <= h,
                 None => false,
             }
@@ -127,88 +182,69 @@ pub fn evaluate(inputs: &EvalInputs) -> ConsentEval {
 
     let mut research: Vec<ResearchRecord> = Vec::new();
     let mut consent_any_kind: u32 = 0;
-    // (tile_index, record_index, subject) for every parseable consent record
-    // of any purpose (hyper-tile), for counting.
     let mut consent_payloads: Vec<(u32, u32, [u8; 16])> = Vec::new();
-    // Edge event-log payload counts per tile (32-byte type-64 records only).
     let mut edge_event_counts: HashMap<u32, u32> = HashMap::new();
-    // Marks, in walk order: (target_tile_type, target_tile_id, record_index,
-    // set_or_clear). Only MARK_CONSENT_WITHDRAWN withholds.
     let mut marks: Vec<(u32, u64, u32, u8)> = Vec::new();
-    // (tile_index -> tile_id) for mark matching, from unverified headers.
     let mut tile_ids: HashMap<u32, u64> = HashMap::new();
-    // (tile_index -> (type_id, record_count)) for mark materialisation.
     let mut tile_meta: HashMap<u32, (u32, u32)> = HashMap::new();
 
-    for idx in 0..tiles_total {
+    for tile in tiles {
+        let idx = tile.index;
+        let payload = tile.payload;
+        tile_ids.insert(idx, tile.tile_id);
+        tile_meta.insert(idx, (tile.type_id, tile.record_count));
         if is_edge {
-            let Ok((header, payload)) = reader.try_get_edge_tile_unverified(idx as usize) else {
-                continue;
-            };
-            tile_meta.insert(idx, (header.type_id as u32, header.record_count));
-            if header.type_id == TILE_TYPE_CONSENT {
+            if tile.type_id == TILE_TYPE_CONSENT as u32 {
                 let sz = std::mem::size_of::<EdgeConsentRecord>();
                 let n = payload.len() / sz;
                 consent_any_kind += n as u32;
                 for r in 0..n {
                     let rec: EdgeConsentRecord =
                         bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
-                    let class = edge_class(&rec, inputs.now);
                     research.push(ResearchRecord {
                         order: (idx, r as u32),
                         subject: None,
-                        class,
+                        class: edge_class(&rec, now),
                         trusted: trusted(idx),
                     });
                 }
-            } else if header.type_id == s3a_edge::TILE_TYPE_RECORD {
-                // 32-byte event-log payloads only; 96-byte identity records
-                // are exempt (DD-53) and other sizes are unknown layout.
-                if header.record_count > 0 {
-                    let sz = payload.len() / header.record_count as usize;
+            } else if tile.type_id == s3a_edge::TILE_TYPE_RECORD as u32 {
+                if tile.record_count > 0 {
+                    let sz = payload.len() / tile.record_count as usize;
                     if sz == 32 {
-                        edge_event_counts.insert(idx, header.record_count);
+                        edge_event_counts.insert(idx, tile.record_count);
                     }
                 }
             }
-        } else {
-            let Ok((header, payload)) = reader.try_get_tile_unverified(idx as usize) else {
-                continue;
-            };
-            tile_ids.insert(idx, header.tile_id);
-            tile_meta.insert(idx, (header.tile_type, header.record_count));
-            if header.tile_type == TileType::CONSENT {
-                let sz = std::mem::size_of::<ConsentRecord>();
-                let n = payload.len() / sz;
-                consent_any_kind += n as u32;
-                for r in 0..n {
-                    let rec: ConsentRecord =
-                        bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
-                    consent_payloads.push((idx, r as u32, rec.subject_id));
-                    if rec.purpose == ConsentPurpose::Research as u32 {
-                        let class = hyper_class(&rec, inputs.now);
-                        research.push(ResearchRecord {
-                            order: (idx, r as u32),
-                            subject: Some(rec.subject_id),
-                            class,
-                            trusted: trusted(idx),
-                        });
-                    }
+        } else if tile.type_id == TileType::CONSENT {
+            let sz = std::mem::size_of::<ConsentRecord>();
+            let n = payload.len() / sz;
+            consent_any_kind += n as u32;
+            for r in 0..n {
+                let rec: ConsentRecord =
+                    bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
+                consent_payloads.push((idx, r as u32, rec.subject_id));
+                if rec.purpose == ConsentPurpose::Research as u32 {
+                    research.push(ResearchRecord {
+                        order: (idx, r as u32),
+                        subject: Some(rec.subject_id),
+                        class: hyper_class(&rec, now),
+                        trusted: trusted(idx),
+                    });
                 }
-            } else if header.tile_type == TileType::MARKS {
-                let sz = std::mem::size_of::<MarkRecord>();
-                let n = payload.len() / sz;
-                for r in 0..n {
-                    let m: MarkRecord =
-                        bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
-                    if m.mark_kind == MARK_CONSENT_WITHDRAWN {
-                        marks.push((
-                            m.target_tile_type,
-                            m.target_tile_id,
-                            m.record_index,
-                            m.set_or_clear,
-                        ));
-                    }
+            }
+        } else if tile.type_id == TileType::MARKS {
+            let sz = std::mem::size_of::<MarkRecord>();
+            let n = payload.len() / sz;
+            for r in 0..n {
+                let m: MarkRecord = bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
+                if m.mark_kind == MARK_CONSENT_WITHDRAWN {
+                    marks.push((
+                        m.target_tile_type,
+                        m.target_tile_id,
+                        m.record_index,
+                        m.set_or_clear,
+                    ));
                 }
             }
         }
