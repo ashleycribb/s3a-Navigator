@@ -210,5 +210,40 @@ denominator, sealed vs suggestion labeled, chosen judgment is the
 latest sealed per paper+question (latest suggestion where none is
 sealed), papers without judgments and unmatched identities counted
 honestly, measured token totals over all judgment records read.
-Navigator stays read-only — sealing judgments from the Litmus
-registry into Tile 20 is a later gated writer step.
+The viewer stays read-only; judgments enter through the separate
+explicit import mode below.
+
+## Registry-to-Tile-20 judgment import (`--import-judgments`, Dec 16, 2026 iteration)
+
+```sh
+s3a-navigator --import-judgments registry.jsonl --into corpus.s3a --out corpus-judged.s3a
+# explicit human gate (named human required):
+s3a-navigator --import-judgments registry.jsonl --into corpus.s3a --out corpus-judged.s3a --seal --sealed-by "Ashley Cribb"
+```
+
+Writes a NEW archive to `--out` (required, never in place, never
+`-`); the input archive is never mutated. Existing tiles and
+judgments are preserved; imported judgments append as new Tile 20
+tiles and the integrity chain is resealed. Imported judgments are
+`suggestion` ALWAYS — even when the registry record says sealed —
+unless `--seal --sealed-by <named human>` explicitly gates them,
+recording `sealed_by`/`sealed_at_sec`. Never auto-seal.
+
+Registry JSONL is append-only snapshots: last snapshot per
+`registry_id` wins, superseded snapshots counted. Answers map from
+Decisions shape (noul → boolean + probability, choice/score →
+answer + confidence); question-set version is the registry
+`question_map` fingerprint. Duplicates (same paper + question +
+version + judged_at) are skipped and counted; unmappable records
+are reported with reasons in the versioned receipt
+(`schema: s3a-navigator-import-judgments`), never fabricated. The
+registry stores no judged-at, so dateless records need
+`--judged-at-sec <epoch>` asserted by the caller — import time is
+never silently substituted. `--judge-model`,
+`--judge-model-version`, and `--input-rung` default to
+`gemini-decision-1` / `unknown` / `abstract` and are stated in
+each judgment. Registry usage tokens are per judging call: the
+call total rides on the first imported judgment per paper so
+Interpret token totals count it once. Packed-slots and Edge
+archives are refused with a stated reason (the append writer
+assumes stride layout).

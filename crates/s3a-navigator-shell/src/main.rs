@@ -8,9 +8,9 @@
 use std::process::ExitCode;
 
 use s3a_navigator_shell::{
-    corpus_report_with_source, extract_report_with_source, manifest_with_source, parse_cli_args,
-    records_report_with_source, vault_view_with_source, CliArgs, PackTileDescriptorSource,
-    PackTileExtractSource, PackTileRecordSource, VaultView,
+    corpus_report_with_source, extract_report_with_source, import_judgments_report,
+    manifest_with_source, parse_cli_args, records_report_with_source, vault_view_with_source,
+    CliArgs, PackTileDescriptorSource, PackTileExtractSource, PackTileRecordSource, VaultView,
 };
 
 fn cli() -> Result<CliArgs, String> {
@@ -127,6 +127,52 @@ fn run_extract(args: &CliArgs) -> ExitCode {
     }
 }
 
+/// Registry-to-Tile-20 judgment import: the separate explicit
+/// write path, clearly not the read-only viewer. Reads the registry
+/// JSONL and the input archive, writes a NEW archive to `--out`
+/// (parser guarantees it differs from the input), prints the JSON
+/// receipt. Suggestion by default; `--seal` needs a named human.
+fn run_import(args: &CliArgs) -> ExitCode {
+    let cli = args.import.as_ref().expect("import mode");
+    let out = args.out.as_deref().expect("--out required by parser");
+    let bytes = match std::fs::read(&args.path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("s3a-navigator: {}: {e}", args.path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let registry = match std::fs::read_to_string(&cli.registry_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("s3a-navigator: {}: {e}", cli.registry_path);
+            return ExitCode::FAILURE;
+        }
+    };
+    let (receipt, data) = import_judgments_report(
+        &args.path.display().to_string(),
+        &bytes,
+        &registry,
+        Some(out),
+        cli,
+    );
+    if !receipt.errors.is_empty() {
+        print!("{}", receipt.to_json());
+        return ExitCode::FAILURE;
+    }
+    let data = data.expect("new archive bytes on success");
+    match std::fs::write(out, &data) {
+        Ok(()) => {
+            print!("{}", receipt.to_json());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("s3a-navigator: {out}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Corpus three-stage panel text when the archive holds papers;
 /// `None` when it does not (panel absent, never empty theater).
 fn load_corpus_panel(args: &CliArgs) -> Option<String> {
@@ -163,6 +209,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.import.is_some() {
+        return run_import(&args);
+    }
     if args.extract.is_some() {
         return run_extract(&args);
     }
@@ -271,6 +320,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.import.is_some() {
+        return run_import(&args);
+    }
     if args.extract.is_some() {
         return run_extract(&args);
     }
