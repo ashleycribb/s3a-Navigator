@@ -237,8 +237,7 @@ pub(crate) fn evaluate_tiles(
             let sz = std::mem::size_of::<MarkRecord>();
             let n = payload.len() / sz;
             for r in 0..n {
-                let m: MarkRecord =
-                    bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
+                let m: MarkRecord = bytemuck::pod_read_unaligned(&payload[r * sz..(r + 1) * sz]);
                 if m.mark_kind == MARK_CONSENT_WITHDRAWN {
                     marks.push((
                         m.target_tile_type,

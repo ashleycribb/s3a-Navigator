@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use s3a_core::{
     FileHeader, HyperTileHeader, SealedDirectoryEntry, SealedEndCap, SealedEndCapV2,
     SealedIndexHeaderV2, SealedTileIndexEntry, FILE_HEADER_SIZE, HYPER_TILE_HEADER_SIZE,
-    SEALED_ENDCAP_MAGIC_V1, SEALED_ENDCAP_MAGIC_V2, SEALED_ENDCAP_SIZE,
-    SEALED_INDEX_ENTRY_SIZE_V2, SEALED_INDEX_HEADER_SIZE_V2, SEALED_INDEX_MAGIC_V2,
+    SEALED_ENDCAP_MAGIC_V1, SEALED_ENDCAP_MAGIC_V2, SEALED_ENDCAP_SIZE, SEALED_INDEX_ENTRY_SIZE_V2,
+    SEALED_INDEX_HEADER_SIZE_V2, SEALED_INDEX_MAGIC_V2,
 };
 use s3a_engine::{
     compute_endcap_crc32, compute_endcap_crc32_v2, compute_seal_hash_v2, verify_seal_chain,
